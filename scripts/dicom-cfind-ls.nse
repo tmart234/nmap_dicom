@@ -355,7 +355,7 @@ function CfindSession:drop(send_abort)
     if send_abort then
       dicom.do_abort(self.sock)
     else
-      pcall(function() self.sock:close() end)
+      pcall(self.sock.close, self.sock)
     end
     self.sock = nil
   end
@@ -510,29 +510,37 @@ function CfindSession:query_once(query_tags, level, max_results)
         end
       end
     elseif cfind_status == dicom.STATUS.SUCCESS
-        or cfind_status == dicom.STATUS.CANCEL then
+        or cfind_status == dicom.STATUS.CANCEL
+        or (cfind_status >= 0xB000 and cfind_status <= 0xBFFF) then
       stdnse.debug1("C-FIND: finished (status=0x%04X) -- %d results",
         cfind_status, #results)
       break
     else
-      stdnse.debug1("C-FIND: status 0x%04X -- stopping", cfind_status)
-      break
+      stdnse.debug1("C-FIND: failure status 0x%04X -- stopping", cfind_status)
+      if #results > 0 then return true, results end
+      return false, string.format("DIMSE_STATUS(0x%04X)", cfind_status)
     end
   end
 
   return true, results
 end
 
--- Perform a C-FIND query with automatic fallback to minimal tags on A-ABORT.
+-- Perform a C-FIND query with automatic fallback to minimal tags on A-ABORT
+-- or DIMSE identifier/processing refusal (0xA9xx / 0xCxxx).
 function CfindSession:query(query_tags, level, max_results, minimal_tags)
   local ok, results = self:query_once(query_tags, level, max_results)
   if ok then
     return true, results, false
   end
 
-  if results == "A-ABORT" and minimal_tags and #query_tags > #minimal_tags then
-    stdnse.debug1("C-FIND: A-ABORT with %d tags at %s; retrying with %d minimal tags",
-      #query_tags, level, #minimal_tags)
+  local err_s = tostring(results or "")
+  local can_retry_minimal = (err_s == "A-ABORT")
+    or (err_s:find("^DIMSE_STATUS%(0xA9") ~= nil)
+    or (err_s:find("^DIMSE_STATUS%(0xC") ~= nil)
+
+  if can_retry_minimal and minimal_tags and #query_tags > #minimal_tags then
+    stdnse.debug1("C-FIND: %s with %d tags at %s; retrying with %d minimal tags",
+      err_s, #query_tags, level, #minimal_tags)
     ok, results = self:query_once(minimal_tags, level, max_results)
     if ok then
       return true, results, true
@@ -579,9 +587,14 @@ local function do_cget(host, port, called_ae, calling_ae, get_sop,
     roles[#roles + 1] = { uid = sop, scu = true, scp = true }
   end
 
+  local cget_ts = {
+    dicom.TRANSFER_SYNTAX.EXPLICIT_LE,
+    dicom.TRANSFER_SYNTAX.IMPLICIT_LE,
+    dicom.TRANSFER_SYNTAX.EXPLICIT_BE,
+  }
   local ok, sock, pctxs, server_max_pdu = associate_with_backoff(
     host, port, called_ae, calling_ae, all_sops, max_pdu,
-    timeout_s, nil, roles, tls)
+    timeout_s, cget_ts, roles, tls)
   if not ok then
     return 0, 0, sock
   end
@@ -599,7 +612,7 @@ local function do_cget(host, port, called_ae, calling_ae, get_sop,
 
   -- Build and send C-GET-RQ
   local cmd_bytes = dicom.build_cget_rq(1, get_sop)
-  local ds_bytes  = dicom.build_cfind_dataset(level, clone_tags(query_tags), ts)
+  local ds_bytes  = dicom.build_cget_dataset(level, clone_tags(query_tags), ts)
 
   local sent_ok = dicom.send_dimse(sock, pctx_id, cmd_bytes, ds_bytes, eff_max)
   if not sent_ok then
@@ -690,7 +703,7 @@ local function do_cget(host, port, called_ae, calling_ae, get_sop,
   end
 
   if peer_aborted then
-    pcall(function() sock:close() end)
+    pcall(sock.close, sock)
   elseif clean_end then
     dicom.do_release(sock, 3)
   else
@@ -874,10 +887,12 @@ action = function(host, port)
         else
           local stags, sbase = build_study_tags("")
           local ok, rows, fb = sess:query(stags, "STUDY", max_results, sbase)
-          if not ok and rows == "NO_ACCEPTED_PCTX" and not explicit_model then
+          if not ok and (rows == "NO_ACCEPTED_PCTX" or rows == "DIMSE_STATUS(0x0122)")
+              and not explicit_model then
             -- Auto-fallback to Patient Root for legacy SCPs that do not
             -- implement Study Root Q/R.
-            stdnse.debug1("C-FIND: Study Root not accepted; falling back to Patient Root")
+            stdnse.debug1("C-FIND: Study Root not accepted (%s); falling back to Patient Root",
+              tostring(rows))
             info_model = "patient"
             find_sop = dicom.SOP_CLASS.PATIENT_ROOT_QR_FIND
             get_sop  = dicom.SOP_CLASS.PATIENT_ROOT_QR_GET
@@ -1021,6 +1036,7 @@ action = function(host, port)
       stdnse.debug1("C-FIND failed on unconfirmed endpoint: %s", err_s)
       return nil
     end
+    local dimse_hex = err_s:match("^DIMSE_STATUS%(0x(%x+)%)$")
     if err_s == "NO_ACCEPTED_PCTX" then
       out["Error"] = "No accepted presentation context for C-FIND"
     elseif err_s == "A-ABORT" then
@@ -1029,6 +1045,26 @@ action = function(host, port)
         "The server may require a recognized calling AE title or have Query/Retrieve disabled " ..
         "(tried calling_ae='%s', called_ae='%s').",
         calling_ae, called_ae)
+    elseif dimse_hex then
+      local code = tonumber(dimse_hex, 16) or 0
+      if code == 0x0124 then
+        out["Error"] = string.format(
+          "C-FIND refused: Not Authorized (status 0x0124; tried calling_ae='%s', called_ae='%s')",
+          calling_ae, called_ae)
+      elseif code == 0x0122 then
+        out["Error"] = "C-FIND refused: SOP Class not supported (status 0x0122)"
+      elseif code >= 0xA700 and code <= 0xA7FF then
+        out["Error"] = string.format("C-FIND refused: Out of Resources (status 0x%04X)", code)
+      elseif code >= 0xA900 and code <= 0xA9FF then
+        out["Error"] = string.format(
+          "C-FIND failed: Identifier does not match SOP Class (status 0x%04X)", code)
+      elseif code >= 0xC000 and code <= 0xCFFF then
+        out["Error"] = string.format(
+          "C-FIND failed: Unable to process (status 0x%04X; server may reject calling_ae='%s' or query keys)",
+          code, calling_ae)
+      else
+        out["Error"] = string.format("C-FIND refused with DIMSE status 0x%04X", code)
+      end
     else
       out["Error"] = string.format("C-FIND failed: %s", err_s)
     end
@@ -1036,7 +1072,7 @@ action = function(host, port)
   end
 
   if used_fallback and verbose then
-    stdnse.verbose1("C-FIND: server aborted with extended tags; used minimal query")
+    stdnse.verbose1("C-FIND: server rejected extended tags; used minimal query")
   end
 
   if #patient_order == 0 then
@@ -1161,7 +1197,13 @@ action = function(host, port)
   out["Listing"] = lines
 
   if #patient_order > 0 then
-    out["WARNING"] = "Patient data accessible without authentication"
+    if called_ae == "ANY-SCP" and calling_ae == "FINDSCU" then
+      out["WARNING"] = "Patient data accessible without authentication"
+    else
+      out["WARNING"] = string.format(
+        "Patient data accessible without user authentication (calling_ae='%s', called_ae='%s')",
+        calling_ae, called_ae)
+    end
   end
 
   if saved_total > 0 then

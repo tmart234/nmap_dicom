@@ -9,16 +9,18 @@ self = false
 -- consistently against upstream Nmap conventions.
 max_line_length = 250
 
+not_globals = {
+  "string", "table", "math", "io", "os", "utf8", "coroutine", "debug", "package",
+}
+
 read_globals = {
-  "nmap", "stdnse", "string", "table", "math", "shortport", "ipOps", "tab",
-  "io", "os", "bin", "tableaux", "json", "openssl", "datetime",
   "SCRIPT_NAME", "SCRIPT_PATH", "SCRIPT_TYPE",
 }
 
 -- NSE script-globals (set at top of every .nse file).
 globals = {
   "description", "categories", "author", "license",
-  "portrule", "hostrule", "action", "dependencies",
+  "portrule", "hostrule", "prerule", "postrule", "action", "dependencies",
 }
 
 ignore = {

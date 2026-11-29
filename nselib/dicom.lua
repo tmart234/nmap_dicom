@@ -7,8 +7,7 @@
 -- C-ECHO, C-STORE, C-FIND, C-GET, and C-MOVE.
 --
 -- Supports Implicit VR Little Endian, Explicit VR Little Endian, and
--- Explicit VR Big Endian transfer syntaxes for dataset parsing, and
--- Implicit/Explicit VR Little Endian for dataset encoding.
+-- Explicit VR Big Endian transfer syntaxes for dataset encoding and parsing.
 --
 -- Designed to be shared across all DICOM NSE scripts (dicom-ping,
 -- dicom-info, dicom-brute, dicom-cfind-ls, dicom-cmove, dicom-get,
@@ -967,6 +966,7 @@ function parse_dataset_explicit(ds_bytes, endian)
     -- Need VR bytes
     if pos + 5 > #ds_bytes then break end
     local vr = ds_bytes:sub(pos + 4, pos + 5)
+    if not KNOWN_VRS[vr] then break end
 
     local vlen, data_start
     if LONG_VRS[vr] then
@@ -981,53 +981,80 @@ function parse_dataset_explicit(ds_bytes, endian)
       data_start = pos + 8
     end
 
-    -- Undefined-length sequences/fragments: skip to delimitation using Explicit VR
-    -- framing for nested elements inside items (PS3.5 section 7.5).
+    -- Undefined-length sequences/fragments (PS3.5 sections 6.2.2 and 7.5).
+    -- Per PS3.5 section 6.2.2, an undefined-length UN element is a Sequence of
+    -- Items encoded in Implicit VR Little Endian regardless of the surrounding
+    -- Explicit VR transfer syntax.
     if vlen == 0xFFFFFFFF then
       pos = data_start
       local depth = 1
-      while pos + 7 <= #ds_bytes and depth > 0 do
-        local g2 = string.unpack(i2_fmt, ds_bytes, pos)
-        local e2 = string.unpack(i2_fmt, ds_bytes, pos + 2)
-        if g2 == 0xFFFE then
-          local l2 = string.unpack(i4_fmt, ds_bytes, pos + 4)
-          if e2 == 0xE0DD or e2 == 0xE00D then
+      if vr == "UN" then
+        while pos + 7 <= #ds_bytes and depth > 0 do
+          local g2 = string.unpack("<I2", ds_bytes, pos)
+          local e2 = string.unpack("<I2", ds_bytes, pos + 2)
+          local l2 = string.unpack("<I4", ds_bytes, pos + 4)
+          if g2 == 0xFFFE and (e2 == 0xE0DD or e2 == 0xE00D) then
             depth = depth - 1
             pos = pos + 8
-          elseif e2 == 0xE000 then
-            if l2 == 0xFFFFFFFF then
-              depth = depth + 1
-              pos = pos + 8
-            else
-              if pos + 7 + l2 > #ds_bytes + 1 then
-                pos = #ds_bytes + 1
-                break
-              end
-              pos = pos + 8 + l2
-            end
-          else
-            pos = pos + 8
-          end
-        else
-          local vr2 = ds_bytes:sub(pos + 4, pos + 5)
-          local l2, dstart
-          if LONG_VRS[vr2] then
-            if pos + 11 > #ds_bytes then pos = #ds_bytes + 1; break end
-            l2 = string.unpack(i4_fmt, ds_bytes, pos + 8)
-            dstart = pos + 12
-          else
-            l2 = string.unpack(i2_fmt, ds_bytes, pos + 6)
-            dstart = pos + 8
-          end
-          if l2 == 0xFFFFFFFF then
+          elseif l2 == 0xFFFFFFFF then
             depth = depth + 1
-            pos = dstart
+            pos = pos + 8
           else
-            if dstart + l2 - 1 > #ds_bytes then
+            if pos + 7 + l2 > #ds_bytes + 1 then
               pos = #ds_bytes + 1
               break
             end
-            pos = dstart + l2
+            pos = pos + 8 + l2
+          end
+        end
+      else
+        while pos + 7 <= #ds_bytes and depth > 0 do
+          local g2 = string.unpack(i2_fmt, ds_bytes, pos)
+          local e2 = string.unpack(i2_fmt, ds_bytes, pos + 2)
+          if g2 == 0xFFFE then
+            local l2 = string.unpack(i4_fmt, ds_bytes, pos + 4)
+            if e2 == 0xE0DD or e2 == 0xE00D then
+              depth = depth - 1
+              pos = pos + 8
+            elseif e2 == 0xE000 then
+              if l2 == 0xFFFFFFFF then
+                depth = depth + 1
+                pos = pos + 8
+              else
+                if pos + 7 + l2 > #ds_bytes + 1 then
+                  pos = #ds_bytes + 1
+                  break
+                end
+                pos = pos + 8 + l2
+              end
+            else
+              pos = pos + 8
+            end
+          else
+            local vr2 = ds_bytes:sub(pos + 4, pos + 5)
+            local l2, dstart
+            if not KNOWN_VRS[vr2] then
+              -- Hybrid Implicit-VR element inside SQ item (legacy SCP quirk)
+              l2 = string.unpack(i4_fmt, ds_bytes, pos + 4)
+              dstart = pos + 8
+            elseif LONG_VRS[vr2] then
+              if pos + 11 > #ds_bytes then pos = #ds_bytes + 1; break end
+              l2 = string.unpack(i4_fmt, ds_bytes, pos + 8)
+              dstart = pos + 12
+            else
+              l2 = string.unpack(i2_fmt, ds_bytes, pos + 6)
+              dstart = pos + 8
+            end
+            if l2 == 0xFFFFFFFF then
+              depth = depth + 1
+              pos = dstart
+            else
+              if dstart + l2 - 1 > #ds_bytes then
+                pos = #ds_bytes + 1
+                break
+              end
+              pos = dstart + l2
+            end
           end
         end
       end
@@ -1415,7 +1442,7 @@ end
 -- @param sock Connected Nmap socket (TLS)
 -- @return certificate table (see nmap sslcert), or nil
 function get_cert(sock)
-  local ok, cert = pcall(function() return sock:get_ssl_certificate() end)
+  local ok, cert = pcall(sock.get_ssl_certificate, sock)
   if ok then return cert end
   return nil
 end
@@ -1650,7 +1677,7 @@ function recv_dimse(sock, timeout_s, carry)
     -- Read additional PDUs until we have the complete dataset.
     -- The dataset may span many P-DATA-TF PDUs (common for images).
     -- We stop when the last dataset PDV has MCH bit 1 set (last fragment).
-    local max_reads = 2000  -- safety limit for very large datasets
+    local max_reads = 16384  -- safety limit for very large datasets
     local reads = 0
     while not ds_complete and reads < max_reads do
       reads = reads + 1
@@ -1695,7 +1722,7 @@ function start_connection(host, port)
   dcm['socket'] = nmap.new_socket()
   local proto = tls_enabled(port) and "ssl" or "tcp"
   status, err = dcm['socket']:connect(host, port, proto)
-  if status == false then
+  if not status then
     return false, "DICOM: Failed to connect to host: " .. err
   end
   return true, dcm
@@ -1706,7 +1733,7 @@ function send(dcm, data)
   stdnse.debug2("DICOM: Sending DICOM packet (%d)", #data)
   if dcm['socket'] then
     local status, err = dcm['socket']:send(data)
-    if status == false then return false, err end
+    if not status then return false, err end
   else
     return false, "No socket found. Check your DICOM object"
   end
@@ -1716,7 +1743,7 @@ end
 --- Legacy: receive(dcm)
 function receive(dcm)
   local status, data = dcm['socket']:receive()
-  if status == false then return false, data end
+  if not status then return false, data end
   stdnse.debug1("DICOM: receive() read %d bytes", #data)
   return true, data
 end
@@ -1724,7 +1751,7 @@ end
 --- Legacy: associate(host, port, calling_aet, called_aet)
 function associate(host, port, calling_aet, called_aet)
   local status, dcm = start_connection(host, port)
-  if status == false then return false, dcm end
+  if not status then return false, dcm end
 
   local application_context_name = "1.2.840.10008.3.1.1.1"
   local application_context = string.pack(">B B s2", 0x10, 0x0,
@@ -1751,6 +1778,7 @@ function associate(host, port, calling_aet, called_aet)
   local calling_ae_title = calling_aet
       or stdnse.get_script_args("dicom.calling_aet") or "ECHOSCU"
   if #called_ae_title > 16 or #calling_ae_title > 16 then
+    pcall(dcm['socket'].close, dcm['socket'])
     return false,
         "Calling/Called Application Entity Title must be less than 16 bytes"
   end
@@ -1766,11 +1794,15 @@ function associate(host, port, calling_aet, called_aet)
   local header
   status, header = pdu_header_encode(PDU_CODES["ASSOCIATE_REQUEST"],
       #assoc_request)
-  if status == false then return false, header end
+  if not status then
+    pcall(dcm['socket'].close, dcm['socket'])
+    return false, header
+  end
 
   assoc_request = header .. assoc_request
 
   if #assoc_request < MIN_SIZE_ASSOC_REQ then
+    pcall(dcm['socket'].close, dcm['socket'])
     return false, string.format(
       "ASSOCIATE request PDU must be at least %d bytes and we tried to send" ..
       " %d.",
@@ -1778,12 +1810,18 @@ function associate(host, port, calling_aet, called_aet)
   end
   local err
   status, err = send(dcm, assoc_request)
-  if status == false then
+  if not status then
+    pcall(dcm['socket'].close, dcm['socket'])
     return false, string.format("Couldn't send ASSOCIATE request:%s", err)
   end
   status, err = receive(dcm)
-  if status == false then
+  if not status then
+    pcall(dcm['socket'].close, dcm['socket'])
     return false, string.format("Couldn't read ASSOCIATE response:%s", err)
+  end
+  if #err < MIN_HEADER_LEN then
+    pcall(dcm['socket'].close, dcm['socket'])
+    return false, "Received short response"
   end
 
   local resp_type, _, resp_length = string.unpack(">B B I4", err)
@@ -1793,8 +1831,10 @@ function associate(host, port, calling_aet, called_aet)
     return true, dcm
   elseif resp_type == PDU_CODES["ASSOCIATE_REJECT"] then
     stdnse.debug1("ASSOCIATE REJECT message found!")
+    pcall(dcm['socket'].close, dcm['socket'])
     return false, "ASSOCIATE REJECT received"
   else
+    pcall(dcm['socket'].close, dcm['socket'])
     return false, "Received unknown response"
   end
 end
@@ -1802,10 +1842,10 @@ end
 --- Legacy: send_pdata(dicom, data)
 function send_pdata(dicom, data)
   local status, header = pdu_header_encode(PDU_CODES["DATA"], #data)
-  if status == false then return false, header end
+  if not status then return false, header end
   local err
   status, err = send(dicom, header .. data)
-  if status == false then return false, err end
+  if not status then return false, err end
 end
 
 -- --- New API --------------------------------------------------------
@@ -1893,11 +1933,9 @@ function do_abort(sock, source, reason)
   if not sock then return end
   source = source or 0
   reason = reason or 0
-  pcall(function()
-    tcp_send(sock, string.pack(">B B I4 B B B B",
-      PDU_CODES.ABORT, 0x00, 0x04, 0x00, 0x00, source, reason))
-  end)
-  pcall(function() sock:close() end)
+  pcall(tcp_send, sock, string.pack(">B B I4 B B B B",
+    PDU_CODES.ABORT, 0x00, 0x04, 0x00, 0x00, source, reason))
+  pcall(sock.close, sock)
 end
 
 --- Send A-RELEASE-RQ and wait for A-RELEASE-RP (best-effort).
@@ -1915,7 +1953,7 @@ function do_release(sock, timeout_s)
   end
   local ptype = rok and string.byte(resp, 1) or nil
   if ptype == PDU_CODES.RELEASE_RESPONSE or ptype == PDU_CODES.ABORT then
-    pcall(function() sock:close() end)
+    pcall(sock.close, sock)
   else
     do_abort(sock)
   end
@@ -2726,6 +2764,95 @@ function is_expected_dicom_tls_port(port)
   if vname and vname ~= "" and vname ~= "unknown" then return false end
   if tonumber(port.number) == 2762 then return true end
   return port.service == "dicom-tls" or port.service == "dicom"
+end
+
+local unittest = require "unittest"
+if not unittest.testing() then
+  return _ENV
+end
+
+test_suite = unittest.TestSuite:new()
+
+-- 1. PDU header encoding
+do
+  local ok, hdr = pdu_header_encode(PDU_CODES.ASSOCIATE_REQUEST, 0x0102)
+  test_suite:add_test(unittest.is_true(ok), "pdu_header_encode valid PDU code")
+  test_suite:add_test(unittest.equal(hdr, "\x01\x00\x00\x00\x01\x02"), "pdu_header_encode wire format")
+  local bad_ok = pdu_header_encode("invalid", 10)
+  test_suite:add_test(unittest.is_false(bad_ok), "pdu_header_encode rejects non-numeric PDU code")
+end
+
+-- 2. Boolean script-arg parser
+test_suite:add_test(unittest.is_true(parse_bool_arg("true", false)), "parse_bool_arg('true') -> true")
+test_suite:add_test(unittest.is_true(parse_bool_arg("1", false)), "parse_bool_arg('1') -> true")
+test_suite:add_test(unittest.is_false(parse_bool_arg("false", true)), "parse_bool_arg('false') -> false")
+test_suite:add_test(unittest.is_false(parse_bool_arg("off", true)), "parse_bool_arg('off') -> false")
+test_suite:add_test(unittest.is_true(parse_bool_arg(nil, true)), "parse_bool_arg(nil, true) -> default")
+
+-- 3. Dataset encode/decode round-trip (Implicit LE, Explicit LE, Explicit BE)
+do
+  local tags = {
+    { group = 0x0008, elem = 0x0052, vr = "CS", value = "STUDY" },
+    { group = 0x0010, elem = 0x0010, vr = "PN", value = "DOE^JANE" },
+    { group = 0x0010, elem = 0x0020, vr = "LO", value = "PAT001" },
+    { group = 0x0009, elem = 0x0010, vr = "LO", value = "ACME_CREATOR" },
+    { group = 0x0009, elem = 0x1001, vr = "US", value = 512 },
+  }
+  for _, ts in ipairs({
+    TRANSFER_SYNTAX.IMPLICIT_LE,
+    TRANSFER_SYNTAX.EXPLICIT_LE,
+    TRANSFER_SYNTAX.EXPLICIT_BE,
+  }) do
+    local raw = encode_dataset(tags, ts)
+    local parsed = parse_dataset(raw, ts)
+    test_suite:add_test(unittest.equal(parsed["0008,0052"], "STUDY"), "round-trip 0008,0052 (" .. ts .. ")")
+    test_suite:add_test(unittest.equal(parsed["0010,0010"], "DOE^JANE"), "round-trip 0010,0010 (" .. ts .. ")")
+    test_suite:add_test(unittest.equal(parsed["0010,0020"], "PAT001"), "round-trip 0010,0020 (" .. ts .. ")")
+    if ts ~= TRANSFER_SYNTAX.IMPLICIT_LE then
+      local priv = extract_private_tags(parsed)
+      test_suite:add_test(unittest.equal(#priv, 2), "extract_private_tags creator+data count (" .. ts .. ")")
+      test_suite:add_test(unittest.is_true(priv[1] and priv[1].is_creator), "private creator flag (" .. ts .. ")")
+      test_suite:add_test(unittest.equal(priv[2] and priv[2].creator, "ACME_CREATOR"), "private creator resolved (" .. ts .. ")")
+      test_suite:add_test(unittest.equal(priv[2] and priv[2].value, "512"), "private US value (" .. ts .. ")")
+    end
+  end
+end
+
+-- 4. PS3.5 section 6.2.2 undefined-length UN sequence (Implicit-VR items inside Explicit-VR dataset)
+do
+  local item_body = implicit_elem(0x0010, 0x0010, "PN", "NESTED^NAME")
+  local un_seq = string.pack("<I2I2c2I2I4", 0x0009, 0x1010, "UN", 0, 0xFFFFFFFF)
+    .. string.pack("<I2I2I4", 0xFFFE, 0xE000, 0xFFFFFFFF)
+    .. item_body
+    .. string.pack("<I2I2I4", 0xFFFE, 0xE00D, 0)
+    .. string.pack("<I2I2I4", 0xFFFE, 0xE0DD, 0)
+  local full_ds = explicit_elem(0x0008, 0x0060, "CS", "CT")
+    .. un_seq
+    .. explicit_elem(0x0010, 0x0020, "LO", "AFTER_UN_SEQ")
+  local parsed = parse_dataset_explicit(full_ds, "<")
+  test_suite:add_test(unittest.equal(parsed["0008,0060"], "CT"), "element before UN undefined-length seq")
+  test_suite:add_test(unittest.equal(parsed["0010,0020"], "AFTER_UN_SEQ"), "element after UN undefined-length seq")
+end
+
+-- 5. Tag spec parser (semicolon/pipe/dot/dash separators, VR/value suffixes)
+do
+  local p = parse_tag_spec("0009.0010:LO=GEMS_IDEN_01;0009-1001|00111010:SH")
+  test_suite:add_test(unittest.equal(#p, 3), "parse_tag_spec count")
+  test_suite:add_test(unittest.equal(p[1].vr, "LO"), "parse_tag_spec explicit VR")
+  test_suite:add_test(unittest.equal(p[1].value, "GEMS_IDEN_01"), "parse_tag_spec value")
+  test_suite:add_test(unittest.equal(p[2].vr, "UN"), "parse_tag_spec default private data VR")
+end
+
+-- 6. Vendor & OEM OID resolution
+do
+  local _, vendor, ver, dev = resolve_vendor_info("OFFIS_DCMTK_367", "1.2.840.113619.2.55.3")
+  test_suite:add_test(unittest.equal(vendor, "DCMTK"), "resolve_vendor_info toolkit")
+  test_suite:add_test(unittest.equal(ver, "3.6.7"), "resolve_vendor_info dotted DCMTK version")
+  test_suite:add_test(unittest.equal(dev, "GE Healthcare"), "resolve_vendor_info OEM manufacturer")
+  local _, _, _, canon = resolve_vendor_info(nil, "1.2.392.200036.9116.2.6.1")
+  test_suite:add_test(unittest.equal(canon, "Canon Medical / Toshiba"), "resolve_vendor_info Canon OID")
+  local _, _, _, fuji = resolve_vendor_info(nil, "1.2.392.200036.9123.10.1")
+  test_suite:add_test(unittest.equal(fuji, "Fujifilm Healthcare / Hitachi"), "resolve_vendor_info Fujifilm/Hitachi OID")
 end
 
 return _ENV

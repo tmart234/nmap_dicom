@@ -46,25 +46,22 @@ Security checks (non-intrusive):
 -- |   Warnings:
 -- |     [DWI-003] http (no TLS) detected
 -- |_    [DWI-002] VULN: Orthanc accepts default credentials (orthanc:orthanc)
---
+---
+
 author = {
   "Tyler M <tmart234()gmail.com>"
 }
 license = "Same as Nmap--See https://nmap.org/book/man-legal.html"
 categories = {"discovery", "safe", "version"}
 
-local shortport = require "shortport"
+local base64    = require "base64"
 local http      = require "http"
+local nmap      = require "nmap"
+local shortport = require "shortport"
 local stdnse    = require "stdnse"
 local string    = require "string"
 local table     = require "table"
-local nmap      = require "nmap"
-
--- Optional: nselib/vulns.lua (not available in all builds)
-local have_vulns, vulns = pcall(require, "vulns")
-
--- optional base64 module provided by Nmap (nselib/base64.lua)
-local base64_ok, base64 = pcall(require, "base64")
+local vulns     = stdnse.silent_require "vulns"
 
 -- -------------------- helpers --------------------
 
@@ -100,11 +97,22 @@ local function body_has(b, needle)
   return b and string.find(lc(b), lc(needle), 1, true) ~= nil
 end
 
+local function has_dicom_auth_hint(r)
+  if not r or not r.header then return false end
+  local wa  = lc(hget(r.header, "WWW-Authenticate") or "")
+  local srv = lc(hget(r.header, "Server") or "")
+  for _, kw in ipairs({"orthanc", "dicom", "dcm4che", "kheops", "dicoogle", "qido", "wado", "pacs"}) do
+    if wa:find(kw, 1, true) or srv:find(kw, 1, true) then
+      return true
+    end
+  end
+  return false
+end
+
 local function make_basic_auth(user, pass)
   if not (user and pass) then return nil end
-  if base64_ok and base64 then
-    local enc = base64.enc or base64.encode
-    if enc then return "Basic " .. enc(("%s:%s"):format(user, pass)) end
+  if base64 and base64.enc then
+    return "Basic " .. base64.enc(("%s:%s"):format(user, pass))
   end
   return nil
 end
@@ -151,9 +159,7 @@ local function http_options(host, port, path, hdr)
   return follow_redirect_once(host, port, r, hdr)
 end
 
--- ---------- lightweight memoization for GET/OPTIONS ----------
-
-local _cache = {}
+-- ---------- lightweight memoization helpers for GET/OPTIONS ----------
 
 local function header_fingerprint(hdr)
   if not hdr then return "" end
@@ -181,27 +187,6 @@ local function cache_key(method, path, hdr)
   return method .. "|" .. path .. "|" .. header_fingerprint(hdr)
 end
 
-local function http_get_cached(host, port, path, hdr)
-  -- Do NOT cache auth'd requests
-  local h = hdr or {}
-  if h["Authorization"] or h["authorization"] then
-    return http_get(host, port, path, hdr)
-  end
-  local k = cache_key("GET", path, hdr)
-  if _cache[k] ~= nil then return _cache[k] end
-  local r = http_get(host, port, path, hdr)
-  _cache[k] = r
-  return r
-end
-
-local function http_options_cached(host, port, path, hdr)
-  local k = cache_key("OPTIONS", path, hdr)
-  if _cache[k] ~= nil then return _cache[k] end
-  local r = http_options(host, port, path, hdr)
-  _cache[k] = r
-  return r
-end
-
 -- -------------------- portrule --------------------
 
 portrule = function(host, port)
@@ -224,6 +209,41 @@ end
 -- -------------------- action --------------------
 
 action = function(host, port)
+  -- Per-(host, port) memoization cache so multi-host / multi-port scans never
+  -- cross-contaminate cached HTTP responses.
+  local _cache = {}
+
+  local function http_get_cached(h_obj, p_obj, path, hdr)
+    local h = hdr or {}
+    if h["Authorization"] or h["authorization"] then
+      return http_get(h_obj, p_obj, path, hdr)
+    end
+    local k = cache_key("GET", path, hdr)
+    if _cache[k] ~= nil then return _cache[k] end
+    local r = http_get(h_obj, p_obj, path, hdr)
+    _cache[k] = r
+    return r
+  end
+
+  local function http_options_cached(h_obj, p_obj, path, hdr)
+    local k = cache_key("OPTIONS", path, hdr)
+    if _cache[k] ~= nil then return _cache[k] end
+    local r = http_options(h_obj, p_obj, path, hdr)
+    _cache[k] = r
+    return r
+  end
+
+  local blanket_auth_checked = false
+  local blanket_auth = false
+  local function is_blanket_auth()
+    if not blanket_auth_checked then
+      blanket_auth_checked = true
+      local rp = http_get_cached(host, port, "/__nmap_probe_nonexistent_12345__")
+      blanket_auth = rp ~= nil and (rp.status == 401 or rp.status == 403)
+    end
+    return blanket_auth
+  end
+
   -- Data collectors (not output tables yet)
   local orthanc_info = nil
   local ui_found = {}
@@ -234,7 +254,7 @@ action = function(host, port)
   -- Safe/optional Nmap 'vulns' integration (no-op if missing)
   local add_vuln = function(_) end
   local vuln_report = nil
-  if have_vulns and vulns and vulns.Report and vulns.Report.new and vulns.STATE then
+  if vulns and vulns.Report and vulns.Report.new and vulns.STATE then
     vuln_report = vulns.Report:new(SCRIPT_NAME, host, port)
     if vuln_report and vuln_report.add then
       add_vuln = function(args)
@@ -276,13 +296,6 @@ action = function(host, port)
     return (hostpart == host.targetname or hostpart == host.ip)
   end
 
-  -- TLS (advisory only)
-  if not (port.version and port.version.service_tunnel == "ssl") then
-    if not is_https_redirect() then
-      warn_code("DWI-003", "http (no TLS) detected")
-    end
-  end
-
   -- -------- Orthanc detection --------
   local orthanc_seen, orthanc_auth, orthanc_version = false, "unknown", nil
   do
@@ -290,7 +303,6 @@ action = function(host, port)
     local r_no = http_get_cached(host, port, "/system", hdr_json)
     if r_no and r_no.status then
       stdnse.debug1("Orthanc check /system: %s. Body len: %d", r_no.status, r_no.body and #r_no.body or 0)
-      -- DEBUG: Show body if we failed to match
       if r_no.status == 200 and not (body_has(r_no.body, '"name"') and body_has(r_no.body, "orthanc")) then
          stdnse.debug1("Orthanc 200 OK but mismatch. Body start: %s", (r_no.body or ""):sub(1,200))
       end
@@ -301,22 +313,22 @@ action = function(host, port)
         orthanc_version = r_no.body:match('"version"%s*:%s*"([^"]+)"') or
                           r_no.body:match('"Version"%s*:%s*"([^"]+)"')
       elseif r_no.status == 401 or r_no.status == 403 then
-        orthanc_seen = true
-        orthanc_auth = "auth-required"
         local orthanc_wa = hget(r_no.header, "WWW-Authenticate")
+        local wa_lc  = lc(orthanc_wa or "")
+        local srv_lc = lc(hget(r_no.header, "Server") or "")
+        local likely_orthanc = wa_lc:find("orthanc", 1, true) ~= nil
+          or srv_lc:find("orthanc", 1, true) ~= nil
+          or tonumber(port.number) == 8042
 
-        -- Default: assume the first WWW-Authenticate we see is the "Global" one for this server
-        if not global_auth then global_auth = orthanc_wa end
-
-        -- default creds probe only if Basic is advertised
-        local wa_lc = lc(orthanc_wa or "")
-        if not no_defs and wa_lc:find("basic", 1, true) then
-          local def_auth = make_basic_auth("orthanc","orthanc")
+        -- Default creds probe only if Basic is advertised and this looks like
+        -- Orthanc (or /system specifically challenged while random paths do not).
+        if not no_defs and wa_lc:find("basic", 1, true) and (likely_orthanc or not is_blanket_auth()) then
+          local def_auth = make_basic_auth("orthanc", "orthanc")
           if def_auth then
             local r_def = http_get_cached(host, port, "/system", { ["Accept"]="application/json", ["Authorization"]=def_auth })
-            if r_def and r_def.status == 200 and r_def.body then
+            if r_def and r_def.status == 200 and r_def.body and body_has(r_def.body, "orthanc") then
+              likely_orthanc = true
               warn_code("DWI-002", "VULN: Orthanc accepts default credentials (orthanc:orthanc)")
-              -- Report as a true vuln
               add_vuln{
                 title = "Orthanc default credentials accepted (orthanc:orthanc)",
                 risk  = "High",
@@ -329,6 +341,12 @@ action = function(host, port)
                                 r_def.body:match('"Version"%s*:%s*"([^"]+)"') or orthanc_version
             end
           end
+        end
+
+        if likely_orthanc then
+          orthanc_seen = true
+          orthanc_auth = "auth-required"
+          if not global_auth then global_auth = orthanc_wa end
         end
       end
     end
@@ -376,7 +394,7 @@ action = function(host, port)
         local bdy    = lc(r.body)
         -- Require dcm4chee-specific markers in the body or specific server
         local has_dcm4chee_marker =
-          bdy:find("dcm4chee%-arc", 1, true) or
+          bdy:find("dcm4chee-arc", 1, true) or
           bdy:find("dcm4che", 1, true)
         local has_dcm4chee_server =
           server:find("wildfly", 1, true) or
@@ -403,14 +421,11 @@ action = function(host, port)
       if r and r.status == 200 and r.body then
         stdnse.debug1("OHIF check %s: 200. Body len %d", p, #r.body)
         local b = lc(r.body)
-        -- IMPROVED: More comprehensive OHIF detection
-        -- Check for common OHIF markers in the HTML
         local is_ohif = body_has(r.body, "data-cy-root")
                      or body_has(r.body, "ohif")
                      or body_has(r.body, "app-config.js")
                      or body_has(r.body, "OHIF")
                      or b:find("<title>ohif", 1, true)
-                     -- Also check for common OHIF React app patterns
                      or (body_has(r.body, "cornerstone") and body_has(r.body, "dicom"))
                      or body_has(r.body, "dicomImageLoader")
 
@@ -458,19 +473,26 @@ action = function(host, port)
   end
 
   -- -------- DICOMweb checks --------
-  -- Skip DICOMweb endpoint detection if this appears to be a frontend-only SPA
-  -- (SPA servers return 200 with HTML for all paths, causing false positives)
+  -- Skip DICOMweb endpoint detection if this server returns 200 text/html for
+  -- arbitrary nonexistent paths (SPA routers, captive portals, catch-all servers).
   local skip_dicomweb_checks = false
-  if ui_found["OHIF Viewer"] then
-    -- Check if this server returns 200 with HTML for a known non-existent path
-    local probe = http_get_cached(host, port, "/__nmap_probe_nonexistent_12345__")
-    if probe and probe.status == 200 then
-      local ct = lc(hget(probe.header, "Content-Type") or "")
-      if ct:find("text/html", 1, true) then
-        stdnse.debug1("SPA catch-all detected (OHIF), skipping DICOMweb endpoint probes")
-        skip_dicomweb_checks = true
+  local spa_checked = false
+  local function is_spa_catchall()
+    if not spa_checked then
+      spa_checked = true
+      local probe = http_get_cached(host, port, "/__nmap_probe_nonexistent_12345__")
+      if probe and probe.status == 200 then
+        local ct = lc(hget(probe.header, "Content-Type") or "")
+        if ct:find("text/html", 1, true) then
+          stdnse.debug1("HTML catch-all / SPA detected, skipping DICOMweb endpoint probes")
+          skip_dicomweb_checks = true
+        end
       end
     end
+    return skip_dicomweb_checks
+  end
+  if ui_found["OHIF Viewer"] then
+    is_spa_catchall()
   end
 
   -- Note: Only include unique base paths. /dicom-web is generic (used by Orthanc, Dicoogle, etc.)
@@ -487,7 +509,6 @@ action = function(host, port)
     local ct = lc(hget(r.header, "Content-Type") or "")
     if ct:find("application/dicom%+json", 1, false) then return true end
     if ct:find("application/json", 1, true) then
-      -- Check for DICOM JSON structure
       return body_has(r.body, '"StudyInstanceUID"')
           or body_has(r.body, '"SeriesInstanceUID"')
           or body_has(r.body, '"SOPInstanceUID"')
@@ -504,10 +525,8 @@ action = function(host, port)
       base .. "/studies?offset=0&limit=1",
     }
     for _, path in ipairs(candidates) do
-      -- Try with DICOM+JSON accept header first
       local r = http_get_cached(host, port, path, { ["Accept"]="application/dicom+json" })
       if r and r.status == 406 then
-        -- Fallback to regular JSON
         r = http_get_cached(host, port, path, { ["Accept"]="application/json" })
       end
       if r then
@@ -519,7 +538,6 @@ action = function(host, port)
   end
 
   for _, b in ipairs(bases) do
-    -- Skip if we detected this is a frontend-only SPA
     if skip_dicomweb_checks then
       stdnse.debug1("Skipping DICOMweb check for %s (SPA detected)", b.base)
       break
@@ -528,12 +546,26 @@ action = function(host, port)
     local r = http_get_cached(host, port, b.base .. "/")
     stdnse.debug1("DICOMweb base check %s/: status=%s", b.base, r and r.status or "nil")
 
-    if r and (r.status == 200 or r.status == 204 or r.status == 401 or r.status == 403) then
+    local base_valid = false
+    if r then
+      if r.status == 200 or r.status == 204 then
+        local ct = lc(hget(r.header, "Content-Type") or "")
+        if ct:find("text/html", 1, true) and is_spa_catchall() then
+          base_valid = false
+        elseif b.base ~= "/api" or ui_found["Kheops"] or is_dicom_json(r)
+            or ct:find("json", 1, true) then
+          base_valid = true
+        end
+      elseif r.status == 401 or r.status == 403 then
+        if orthanc_seen or has_dicom_auth_hint(r) or not is_blanket_auth() then
+          base_valid = true
+        end
+      end
+    end
 
-      -- Found a valid base!
+    if base_valid then
       local qido_status = "unknown"
       local local_wa = hget(r.header, "WWW-Authenticate")
-      if not global_auth and local_wa then global_auth = local_wa end
 
       if do_qido then
         local rq, used_path = qido_try_paths(b.base)
@@ -543,7 +575,6 @@ action = function(host, port)
 
           if is_dicom_json(rq) then
             qido_status = "open"
-            -- True vulnerability: unauthenticated QIDO returns DICOM JSON
             add_vuln{
               title = "DICOMweb QIDO-RS accessible without authentication",
               risk  = "High",
@@ -564,56 +595,76 @@ action = function(host, port)
           elseif rq.status == 503 then
             qido_status = "unavailable"
           else
-            -- DEBUG: Why did QIDO check fail?
             stdnse.debug1("QIDO %s check failed. Status: %s. CT: %s. Body start: %s",
                b.base, rq.status, hget(rq.header,"Content-Type") or "nil", (rq.body or ""):sub(1,100))
           end
         end
       end
 
-      -- Clean string generation for output
-      local extra = ""
-      if local_wa and local_wa ~= global_auth then
-         extra = " (Auth: " .. local_wa .. ")"
-      end
-      local entry = string.format("%s (impl: %s, qido: %s)%s", b.base, b.impl, qido_status, extra)
-      table.insert(endpoints_found, entry)
-      stdnse.debug1("Added endpoint: %s", entry)
+      -- For generic /api/ without Kheops, require QIDO to be open or secured
+      if b.base ~= "/api" or ui_found["Kheops"] or qido_status == "open" or qido_status == "secured" then
+        if not global_auth and local_wa then global_auth = local_wa end
+        local extra = ""
+        if local_wa and local_wa ~= global_auth then
+           extra = " (Auth: " .. local_wa .. ")"
+        end
+        local impl = (b.base == "/dicom-web" and orthanc_seen) and "orthanc" or b.impl
+        local entry = string.format("%s (impl: %s, qido: %s)%s", b.base, impl, qido_status, extra)
+        table.insert(endpoints_found, entry)
+        stdnse.debug1("Added endpoint: %s", entry)
 
-      if do_cors then
-        local rc = http_options_cached(host, port, b.base .. "/studies?limit=0", {
-          ["Origin"] = "https://example.com",
-          ["Access-Control-Request-Method"] = "GET",
-        })
-        if rc and rc.header and rc.status ~= 405 then
-          local acao = hget(rc.header, "Access-Control-Allow-Origin")
-          local acc  = hget(rc.header, "Access-Control-Allow-Credentials")
-          if (acao and lc(acao) == "*") and (acc and truthy(acc)) then
-            warn_code("DWI-004", ("risky CORS at %s (ACAO: * with credentials=true)"):format(b.base))
+        if do_cors then
+          local rc = http_options_cached(host, port, b.base .. "/studies?limit=0", {
+            ["Origin"] = "https://example.com",
+            ["Access-Control-Request-Method"] = "GET",
+          })
+          if rc and rc.header and rc.status ~= 405 then
+            local acao = hget(rc.header, "Access-Control-Allow-Origin")
+            local acc  = hget(rc.header, "Access-Control-Allow-Credentials")
+            if (acao and lc(acao) == "*") and (acc and truthy(acc)) then
+              warn_code("DWI-004", ("risky CORS at %s (ACAO: * with credentials=true)"):format(b.base))
+            end
           end
         end
-      end
 
-      if do_stow then
-        local rs = http_options_cached(host, port, b.base .. "/studies", {
-          ["Access-Control-Request-Method"] = "POST",
-          ["Origin"] = "https://example.com",
-        })
-        if rs and rs.header then
-          local allow = (hget(rs.header, "Allow") or "") .. "," .. (hget(rs.header, "Access-Control-Allow-Methods") or "")
-          if lc(allow):find("post", 1, true) and not (rs.status == 401 or rs.status == 403) then
-            adv_code("DWI-009", ("STOW-RS may allow POST (unauthenticated?) at %s (via OPTIONS)"):format(b.base .. "/studies"))
+        if do_stow then
+          local rs = http_options_cached(host, port, b.base .. "/studies", {
+            ["Access-Control-Request-Method"] = "POST",
+            ["Origin"] = "https://example.com",
+          })
+          if rs and rs.header then
+            local allow = (hget(rs.header, "Allow") or "") .. "," .. (hget(rs.header, "Access-Control-Allow-Methods") or "")
+            if lc(allow):find("post", 1, true) and not (rs.status == 401 or rs.status == 403) then
+              adv_code("DWI-009", ("STOW-RS may allow POST (unauthenticated?) at %s (via OPTIONS)"):format(b.base .. "/studies"))
+            end
           end
         end
       end
     end
   end
 
-  -- WADO-URI presence (safe check)
-  do
+  -- WADO-URI presence (safe check; skip SPA catch-alls and blanket HTTP auth)
+  if not skip_dicomweb_checks then
     local r = http_get_cached(host, port, "/wado")
-    if r and (r.status == 200 or r.status == 400 or r.status == 401 or r.status == 403) then
-      features_found["WADO-URI"] = "Enabled"
+    if r then
+      if r.status == 400 or (r.status == 200 and not lc(hget(r.header, "Content-Type") or ""):find("text/html", 1, true)) then
+        features_found["WADO-URI"] = "Enabled"
+      elseif (r.status == 401 or r.status == 403) and (orthanc_seen or has_dicom_auth_hint(r) or not is_blanket_auth()) then
+        features_found["WADO-URI"] = "Enabled"
+      end
+    end
+  end
+
+  local is_dicom = orthanc_seen or (#endpoints_found > 0)
+    or (next(ui_found) ~= nil) or (next(features_found) ~= nil)
+  if not is_dicom then
+    return nil
+  end
+
+  -- TLS (advisory only -- emitted only once a DICOM/DICOMweb service is confirmed)
+  if not (port.version and port.version.service_tunnel == "ssl") then
+    if not is_https_redirect() then
+      table.insert(warn, 1, "warning [DWI-003]: http (no TLS) detected")
     end
   end
 

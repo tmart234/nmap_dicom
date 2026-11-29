@@ -12,10 +12,16 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
-      - name: Install luacheck
-        run: sudo apt-get update && sudo apt-get install -y lua-check
+      - name: Install luacheck and nmap
+        run: sudo apt-get update && sudo apt-get install -y lua-check nmap
       - name: Lint Lua library and NSE scripts
         run: luacheck nselib/dicom.lua scripts/*.nse
+      - name: Run Nmap NSE unittest suite for dicom.lua
+        run: |
+          set -euxo pipefail
+          OUT="$(nmap -d --datadir . --script=/usr/share/nmap/scripts/unittest.nse --script-args='unittest.run,unittest.tests={dicom}')"
+          echo "$OUT"
+          echo "$OUT" | grep -q "All tests passed"
 
   test-nmap-dicom:
     runs-on: ubuntu-latest
@@ -255,7 +261,7 @@ jobs:
           OUT="${{ steps.test_cfind.outputs.cfind_out }}"
           ! grep -qE 'ERROR: Script execution failed|stack traceback:' "$OUT" \
             || { echo "::error::dicom-cfind-ls hit a Lua error"; tail -n 200 "$OUT"; exit 1; }
-          grep -qE 'No studies found|studies:|studies_found:' "$OUT" \
+          grep -qE 'No studies found|DICOM Q/R Results:|Studies:|studies:|studies_found:' "$OUT" \
             || { echo "::error::dicom-cfind-ls produced unexpected output"; tail -n 200 "$OUT"; exit 1; }
 
       - name: Run Nmap dicom-info (TLS row)

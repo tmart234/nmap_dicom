@@ -83,9 +83,9 @@ Capability-only: `dicom-info` does **not** brute-force AETs or send DIMSE comman
 
 - **Single reusable association & PACS safety:** Runs under `dicom.with_host_lock`, reuses one association across `PATIENT`/`STUDY`/`SERIES`/`IMAGE` drill-down queries (incrementing `MessageID`, transparently reconnecting once for legacy single-query SCPs), retries busy rejects with exponential backoff, caps `C-CANCEL-RQ` drain, and sends `A-ABORT` on error/timeout instead of leaking slots.
 - **PS3.4 Patient Root & automatic fallback:** When `info_model=patient`, queries `PATIENT` level first and supplies `PatientID (0010,0020)` for `STUDY`/`SERIES`/`IMAGE` drill-down; when `info_model` is not pinned and Study Root is rejected, automatically falls back to Patient Root.
-- **Legacy & modern dataset parsing:** Handles undefined-length sequences (`0xFFFFFFFF`) in both Implicit VR and Explicit VR Little Endian, supports Explicit VR Big Endian (`1.2.840.10008.1.2.2`), reassembles multi-PDU fragmented DIMSE command/data sets (respecting `max_pdu=0` unlimited), and safely formats binary private tags.
-- **Private tag enumeration:** Supports `--script-args dicom-cfind-ls.private_tags=true` and custom `dicom-cfind-ls.tags` specs with Private Creator (`gggg,0010-00FF`) resolution.
-- **Safe `C-GET` downloads:** Negotiates SCP/SCU role selection (capped at 127 Storage SOPs per PS3.8) and creates output directories with Nmap's built-in `lfs.mkdir` rather than spawning a shell.
+- **Legacy & modern dataset parsing:** Handles undefined-length sequences (`0xFFFFFFFF`, including PS3.5 §6.2.2 `UN` sequences with Implicit-VR items) in both Implicit VR and Explicit VR Little Endian, supports Explicit VR Big Endian (`1.2.840.10008.1.2.2`) for both queries and responses, reassembles multi-PDU fragmented DIMSE command/data sets (respecting `max_pdu=0` unlimited), and safely formats binary private tags.
+- **Private tag enumeration:** Supports `--script-args dicom-cfind-ls.private_tags=true` (curated OEM private tag catalog) and custom `dicom-cfind-ls.private_tags="00091001:LO;00291010:OB"` specs with Private Creator (`gggg,0010-00FF`) resolution, automatically falling back to minimal tags on `A-ABORT` or `0xA9xx`/`0xCxxx` DIMSE rejections.
+- **Safe `C-GET` downloads:** Negotiates SCP/SCU role selection (capped at 127 Storage SOPs per PS3.8), writes valid DICOM Part 10 (`.dcm`) files, and creates output directories with Nmap's built-in `lfs.mkdir` rather than spawning a shell.
 
 ## DICOM Web script
 Detect DICOM-related HTTP endpoints

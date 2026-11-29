@@ -1,5 +1,6 @@
 local datetime = require "datetime"
 local dicom = require "dicom"
+local math = require "math"
 local nmap = require "nmap"
 local os = require "os"
 local shortport = require "shortport"
@@ -746,7 +747,7 @@ local REJECT_HINTS = {
 
 local function mark_dicom_service(host, port, tls, confirmed)
   if tls == nil then tls = dicom.tls_enabled(port) end
-  if confirmed == false then
+  if not confirmed then
     local cur = port.version and port.version.name
     if cur and cur ~= "" and cur ~= "unknown" and cur ~= "dicom" and cur ~= "dicom-tls" then
       return
@@ -838,7 +839,7 @@ end
 -- Fragile embedded or legacy SCPs with small fixed PDU buffers (e.g. 4 KB) or
 -- tight presentation-context ceilings may reset TCP, send A-ABORT, or send
 -- A-ASSOCIATE-RJ (no-reason-given) on a multi-KB proposal. If a minimal
--- 1-context Verification canary succeeds, step down to "basic" in small
+-- 1-context Verification canary succeeds, step down to "fragile" in small
 -- 4 KB / 16-PC batches so the device is still enumerated.
 local function retry_fragile(host, port, calling_ae, called_ae, err, opts)
   local eligible

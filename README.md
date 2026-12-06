@@ -3,7 +3,7 @@ PR work for nmap dicom
 
 ## Upstream rebase (Nmap 7.992+)
 
-Nmap 7.992 shipped Paulino Calderon's rewritten `nselib/dicom.lua` (a full
+Nmap 7.992 shipped rewritten `nselib/dicom.lua` (a full
 DIMSE toolkit) and eight new DICOM scripts (`dicom-info`, `dicom-cfind-ls`,
 `dicom-cmove`, `dicom-get`, `dicom-store-fuzzer`, `dicom-store-inject`,
 `dicom-slowloris`, `dicom-web-enum`). For the release this repo is **rebased

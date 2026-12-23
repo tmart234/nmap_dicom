@@ -1,42 +1,25 @@
 description = [[
-Attempts to discover DICOM servers (DICOM Service Provider) through a partial C-ECHO request.
-It also detects if the server allows any called Application Entity Title or not.
+Attempts to discover DICOM servers (Service Class Providers) by sending an
+A-ASSOCIATE request and checking for an accept or explicit reject response.
+It also reports whether the server enforces a Called Application Entity
+Title (AET) allowlist and summarizes the server's implementation identity.
 
-The script responds with the message "Called AET check enabled" when the association request
-is rejected due configuration. This value can be bruteforced using dicom-brute.
-
-The Implementation Class UID identifies the implementation (often enough to infer
-the toolkit or vendor), and the Implementation Version Name can often be used to
-extract a meaningful version string.
-
-C-ECHO requests are commonly known as DICOM ping as they are used to test connectivity.
-Normally, a 'DICOM ping' is formed as follows:
-* Client -> A-ASSOCIATE request -> Server
-* Server -> A-ASSOCIATE ACCEPT/REJECT -> Client
-* Client -> C-ECHO request -> Server
-* Server -> C-ECHO response -> Client
-* Client -> A-RELEASE request -> Server
-* Server -> A-RELEASE response -> Client
-
-For this script we only send the A-ASSOCIATE request and look for the success code
-(or an explicit A-ASSOCIATE-REJECT) in the response as it seems to be a reliable
-way of detecting DICOM servers.
+When an association is rejected because of an unrecognized Called AET, the
+script reports "Called AET check enabled"; valid AETs can be discovered
+with <code>dicom-brute</code>. Use <code>-v</code> to display the raw
+Implementation Class UID and Implementation Version Name.
 ]]
 
 ---
--- @usage nmap -p4242 --script dicom-ping <target>
+-- @usage nmap -p 4242 --script dicom-ping <target>
 -- @usage nmap -sV --script dicom-ping <target>
--- @usage nmap -p11114 --script +dicom-ping <target>
+-- @usage nmap -p 11114 --script +dicom-ping <target>
 -- @usage nmap -v --script dicom-ping <target>
--- @usage nmap --script dicom-ping --script-args dicom-ping.extended <target>
 --
--- @args dicom.called_aet       Called Application Entity Title. Default: ANY-SCP
--- @args dicom.tls              Force DICOM-over-TLS ("true"/"false"). Auto-detected
---                              from Nmap -sV or port 2762 when omitted.
--- @args dicom-ping.extended    If set, prints additional identification fields
---                              (implementation class UID and implementation
---                              version name) from the A-ASSOCIATE-AC. This behaves
---                              identically to running Nmap with verbosity (-v).
+-- @args dicom.called_aet  Called Application Entity Title. Default: ANY-SCP
+-- @args dicom.calling_aet Calling Application Entity Title. Default: ECHOSCU
+-- @args dicom.tls         Force DICOM-over-TLS ("true"/"false"). Auto-detected
+--                         from Nmap -sV when omitted.
 --
 -- @output
 -- PORT     STATE SERVICE REASON
@@ -45,38 +28,21 @@ way of detecting DICOM servers.
 -- |   dicom: DICOM Service Provider discovered!
 -- |_  config: Called AET check enabled
 --
--- Known toolkit identified (e.g. Orthanc running natively):
+-- @output
 -- PORT     STATE SERVICE REASON
 -- 4242/tcp open  dicom   syn-ack
 -- | dicom-ping:
 -- |   dicom: DICOM Service Provider discovered!
 -- |   config: Any AET is accepted (Insecure)
--- |   vendor: Orthanc
--- |_  version: 1.11.0
---
--- Completely unrecognized implementation (default output):
--- PORT     STATE SERVICE REASON
--- 104/tcp  open  dicom   syn-ack
--- | dicom-ping:
--- |   dicom: DICOM Service Provider discovered!
--- |   config: Any AET is accepted (Insecure)
--- |   impl_class_uid: 1.2.3.4.5.6.7.8.9
--- |   impl_uid_root: 1.2.3.4.5.6.7.8
--- |   impl_version_name: UNKNOWN_STACK_V2
--- |_  note: Unrecognized - look up UID in OID registry
+-- |_  implementation: Orthanc 1.12.4
 --
 -- @xmloutput
--- <script id="dicom-ping" output="&#xa;  dicom: DICOM Service Provider discovered!&#xa;
---   config: Called AET check enabled"><elem key="dicom">DICOM Service Provider discovered!</elem>
--- <elem key="config">Called AET check enabled</elem>
--- </script>
---
--- @xmloutput
--- <script id="dicom-ping" output="&#xa;  dicom: DICOM Service Provider discovered!&#xa;  config: Any AET is accepted (Insecure)&#xa;  vendor: Orthanc&#xa;  version: 1.11.0"><elem key="dicom">DICOM Service Provider discovered!</elem>
+-- <elem key="dicom">DICOM Service Provider discovered!</elem>
 -- <elem key="config">Any AET is accepted (Insecure)</elem>
--- <elem key="vendor">Orthanc</elem>
--- <elem key="version">1.11.0</elem>
--- </script>
+-- <elem key="implementation">Orthanc 1.12.4</elem>
+--
+-- @see dicom-info.nse
+-- @see dicom-brute.nse
 ---
 
 author = {
@@ -86,23 +52,26 @@ author = {
 }
 license = "Same as Nmap--See https://nmap.org/book/man-legal.html"
 categories = {"discovery", "default", "safe", "auth"}
+dependencies = {"dicom-brute"}
 
-local shortport = require "shortport"
 local dicom     = require "dicom"
-local stdnse    = require "stdnse"
 local nmap      = require "nmap"
+local shortport = require "shortport"
+local stdnse    = require "stdnse"
 local string    = require "string"
 
--- Parent of a UID ("1.2.3.4" -> "1.2.3"), for looking up an unknown
--- Implementation Class UID's organization in an OID registry.
+-- Parent of a UID ("1.2.3.4" -> "1.2.3"), for OID registry lookup under -v.
 local function uid_root(uid)
   return uid:match("^([%d%.]+)%.[^%.]+$") or uid
 end
 
 -- One Verification context, Implicit + Explicit VR Little Endian.
 local VERIFICATION_PC = {
-  abstract_syntax   = dicom.SOP_CLASS.VERIFICATION,
-  transfer_syntaxes = { dicom.TRANSFER_SYNTAX.IMPLICIT_LE, dicom.TRANSFER_SYNTAX.EXPLICIT_LE },
+  abstract_syntax = dicom.SOP_CLASS.VERIFICATION,
+  transfer_syntaxes = {
+    dicom.TRANSFER_SYNTAX.IMPLICIT_LE,
+    dicom.TRANSFER_SYNTAX.EXPLICIT_LE,
+  },
 }
 
 portrule = shortport.port_or_service(
@@ -113,14 +82,14 @@ action = function(host, port)
   local out = stdnse.output_table()
 
   local called_aet = stdnse.get_script_args("dicom.called_aet")
-  local extended   = dicom.parse_bool_arg(stdnse.get_script_args("dicom-ping.extended"), false)
-
   local is_tls = dicom.tls_enabled(port)
 
-  local ok, err, _, info = dicom.associate_extended(host, port, nil, called_aet, {VERIFICATION_PC})
+  local ok, err, _, info = dicom.associate_extended(
+    host, port, nil, called_aet, {VERIFICATION_PC})
 
   if not ok then
-    stdnse.debug1("Association failed: %s", type(err) == "table" and err.err or tostring(err))
+    stdnse.debug1("Association failed: %s",
+      type(err) == "table" and err.err or tostring(err))
     local e = tostring(err or "")
 
     if type(err) == "table" then
@@ -128,45 +97,52 @@ action = function(host, port)
       nmap.set_port_version(host, port)
 
       local reject = err
-      out.dicom  = "DICOM Service Provider discovered!"
+      out.dicom = "DICOM Service Provider discovered!"
       if reject.source == 3 then
-        -- Provider-side reject (congestion / association limit), not an AET check.
-        out.config = string.format("Association rejected: SCP busy (%s)", reject.reason_text or "?")
+        out.config = string.format("Association rejected: SCP busy (%s)",
+          reject.reason_text or "?")
       elseif not called_aet or called_aet == "ANY-SCP" then
         out.config = "Called AET check enabled"
       else
-        out.config = string.format("Association Rejected (Tried AET: %s)", called_aet)
+        out.config = string.format("Association Rejected (Tried AET: %s)",
+          called_aet)
       end
       return out
     end
 
-    if is_tls and dicom.is_likely_mtls_error(err) and dicom.is_expected_dicom_tls_port(port) then
-      out.dicom    = "TLS endpoint detected, but DICOM association failed."
-      out.tls_hint = "Server likely requires Mutual TLS (mTLS) with valid client certificates."
-      out.error    = e
+    if is_tls and dicom.is_likely_mtls_error(err)
+        and dicom.is_expected_dicom_tls_port(port) then
+      out.dicom = "TLS endpoint detected, but DICOM association failed."
+      out.tls_hint = "Server likely requires Mutual TLS (mTLS) "
+        .. "with valid client certificates."
+      out.error = e
 
       local cur = port.version and port.version.name
-      if not cur or cur == "" or cur == "unknown" or cur == "dicom" or cur == "dicom-tls" then
+      if not cur or cur == "" or cur == "unknown"
+          or cur == "dicom" or cur == "dicom-tls" then
         port.version.name = "dicom-tls"
         nmap.set_port_version(host, port)
       end
       return out
     end
 
-    -- Heuristic: plaintext association failed on the IANA DICOM-TLS port
     if not is_tls and tonumber(port.number) == 2762 then
-      out.dicom    = "Possible DICOM/TLS endpoint (plaintext A-ASSOCIATE not accepted)"
-      out.tls_hint = "Port 2762 is open, but DICOM associate could not be completed. Rerun with -sV or --script-args dicom.tls=true to confirm."
-      out.error    = e
+      out.dicom = "Possible DICOM/TLS endpoint "
+        .. "(plaintext A-ASSOCIATE not accepted)"
+      out.tls_hint = "Port 2762 is open; rerun with -sV or "
+        .. "--script-args dicom.tls=true to confirm."
+      out.error = e
       return out
     end
 
     return nil
   end
 
-  -- Success: association accepted
+  -- Association accepted
   local uid, impl_version_name = info.impl_uid, info.impl_version
-  local version, vendor, _, device_vendor = dicom.resolve_vendor_info(impl_version_name, uid)
+  local _, vendor, clean_version, device_vendor =
+    dicom.resolve_vendor_info(impl_version_name, uid)
+
   out.dicom = "DICOM Service Provider discovered!"
   if not called_aet or called_aet == "ANY-SCP" then
     out.config = "Any AET is accepted (Insecure)"
@@ -174,58 +150,47 @@ action = function(host, port)
     out.config = string.format("Called AET accepted (used: %s)", called_aet)
   end
 
-  if is_tls then
-    out.tls_status = "Successfully associated over TLS"
-  elseif tonumber(port.number) == 2762 then
-    out.tls_hint = "Warning: Plaintext DICOM detected on IANA TLS port"
-  end
-
-  local is_verbose = nmap.verbosity() > 1 or extended
-  local identified = (vendor ~= nil)
-
+  local impl
   if vendor then
     port.version.product = vendor
-    out.vendor = vendor
+    if clean_version then port.version.version = clean_version end
+    impl = vendor .. (clean_version and (" " .. clean_version) or "")
+    if device_vendor then
+      impl = impl .. " (device: " .. device_vendor .. ")"
+      port.version.extrainfo = "Device: " .. device_vendor
+    end
+  elseif device_vendor then
+    port.version.product = device_vendor
+    impl = device_vendor
+      .. (clean_version and (" " .. clean_version) or "")
+  elseif impl_version_name then
+    impl = impl_version_name
+  elseif uid then
+    impl = string.format("Unknown (%s)", uid)
   end
 
-  if version then
-    port.version.version = version
-    out.version = version
-  end
+  if impl then out.implementation = impl end
 
-  if device_vendor then
-    out.device_vendor = device_vendor
-    port.version.extrainfo = "Device: " .. device_vendor
+  if is_tls then
+    out.tls = "DICOM over TLS"
+  elseif tonumber(port.number) == 2762 then
+    out.tls_hint = "Warning: Plaintext DICOM detected on IANA TLS port"
   end
 
   port.version.name = is_tls and "dicom-tls" or "dicom"
   nmap.set_port_version(host, port)
 
-  -- Raw fields: show always when unidentified, show on verbose/mismatch when identified
-  if uid then
-    if not identified then
+  if nmap.verbosity() > 1 then
+    if uid then
       out.impl_class_uid = uid
-      local root = uid_root(uid)
-      if root ~= uid then
-        out.impl_uid_root = root
+      if not vendor and not device_vendor then
+        local root = uid_root(uid)
+        if root ~= uid then out.impl_uid_root = root end
       end
-    elseif is_verbose or device_vendor then
-      out.impl_class_uid = uid
     end
-  end
-
-  if impl_version_name then
-    if not identified then
-      out.impl_version_name = impl_version_name
-    elseif is_verbose and version ~= impl_version_name then
+    if impl_version_name and impl_version_name ~= clean_version then
       out.impl_version_name = impl_version_name
     end
-  end
-
-  if not identified and not device_vendor then
-    out.note = "Unrecognized - look up UID in OID registry"
-  elseif not identified and device_vendor then
-    out.note = "Device manufacturer known but toolkit unknown - look up UID for stack details"
   end
 
   return out

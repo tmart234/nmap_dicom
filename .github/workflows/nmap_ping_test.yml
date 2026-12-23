@@ -57,7 +57,7 @@ jobs:
             host_port: 2762
             service_name: stunnel
             compose_services: "orthanc stunnel"
-            nmap_args: "--script-args dicom.timeout_ms=1500"
+            nmap_args: "--script-args dicom-info.timeout=1.5s"
             expect_vendor_version: "false"
 
     steps:
@@ -201,13 +201,12 @@ jobs:
                localhost | tee "$OUT"
           echo "nmap_out=$OUT" >> $GITHUB_OUTPUT
 
-      - name: Assert vendor+version (${{ matrix.dicom_server.name }})
+      - name: Assert implementation+version (${{ matrix.dicom_server.name }})
         if: steps.start_stack.outputs.startup_success == 'true' && matrix.dicom_server.expect_vendor_version != 'false'
         run: |
           OUT="${{ steps.test_script.outputs.nmap_out }}"
-          grep -E '^[|]_?\s*vendor:\s*\S' "$OUT" || grep -E '^[|]\s+vendor:\s*\S' "$OUT" || { echo "::error::Missing vendor"; tail -n 200 "$OUT"; exit 1; }
-          grep -E '^[|]_?\s*version:\s*\S' "$OUT" || grep -E '^[|]\s+version:\s*\S' "$OUT" || { echo "::error::Missing version"; tail -n 200 "$OUT"; exit 1; }
-          grep -E '^[|]_?\s*version:\s*.*[0-9]' "$OUT" || grep -E '^[|]\s+version:\s*.*[0-9]' "$OUT" || { echo "::error::Non-numeric version"; exit 1; }
+          grep -E '^[|]_?\s*implementation:\s*\S' "$OUT" || { echo "::error::Missing implementation"; tail -n 200 "$OUT"; exit 1; }
+          grep -E '^[|]_?\s*implementation:.*[0-9]' "$OUT" || { echo "::error::Missing numeric version in implementation"; tail -n 200 "$OUT"; exit 1; }
 
       - name: Run Nmap dicom-info (${{ matrix.dicom_server.name }})
         id: test_info
@@ -228,18 +227,16 @@ jobs:
         if: steps.start_stack.outputs.startup_success == 'true' && matrix.dicom_server.expect_vendor_version != 'false'
         run: |
           OUT="${{ steps.test_info.outputs.info_out }}"
-          grep -qE 'association:\s+accepted' "$OUT" \
-            || { echo "::error::dicom-info did not get an accept"; tail -n 200 "$OUT"; exit 1; }
-          # Result buckets are nested tables: "accepted:" on one line then
-          # "count: N" indented underneath.
-          grep -A2 -E '^[|][[:space:]]+accepted:[[:space:]]*$' "$OUT" \
-            | grep -qE '^.*count:[[:space:]]*[1-9][0-9]*$' \
-            || { echo "::error::dicom-info produced no accepted bucket with non-zero count"; tail -n 200 "$OUT"; exit 1; }
+          grep -qE '^[|]\s+Implementation:\s+\S' "$OUT" \
+            || { echo "::error::dicom-info missing Implementation line"; tail -n 200 "$OUT"; exit 1; }
+          grep -qE '^[|]\s+Accepted SOP Classes:' "$OUT" \
+            || { echo "::error::dicom-info missing Accepted SOP Classes"; tail -n 200 "$OUT"; exit 1; }
           grep -qE '\bVerification\b' "$OUT" \
             || { echo "::error::Verification not present in dicom-info output"; tail -n 200 "$OUT"; exit 1; }
-          # Sanity-check the new structural fields landed.
-          grep -qE '^[|]\s+services:' "$OUT" \
-            || { echo "::error::dicom-info missing services block"; tail -n 200 "$OUT"; exit 1; }
+          grep -qE '^[|]\s+Services:' "$OUT" \
+            || { echo "::error::dicom-info missing Services block"; tail -n 200 "$OUT"; exit 1; }
+          grep -qE '^[|]\s+Security:' "$OUT" \
+            || { echo "::error::dicom-info missing Security block"; tail -n 200 "$OUT"; exit 1; }
 
       - name: Run Nmap dicom-cfind-ls (orthanc)
         id: test_cfind
@@ -280,12 +277,11 @@ jobs:
                localhost | tee "$OUT"
           echo "info_tls_out=$OUT" >> $GITHUB_OUTPUT
 
-      - name: Assert TLS row (no vendor/version)
+      - name: Assert TLS row (no implementation)
         if: steps.start_stack.outputs.startup_success == 'true' && matrix.dicom_server.expect_vendor_version == 'false'
         run: |
           OUT="${{ steps.test_script.outputs.nmap_out }}"
-          ! grep -qE '^[|]_?\s*vendor:' "$OUT" || { echo "::error::Unexpected vendor on TLS row"; exit 1; }
-          ! grep -qE '^[|]_?\s*version:' "$OUT" || { echo "::error::Unexpected version on TLS row"; exit 1; }
+          ! grep -qE '^[|]_?\s*implementation:' "$OUT" || { echo "::error::Unexpected implementation on TLS row"; exit 1; }
           grep -q "PORT" "$OUT" || { echo "::error::Nmap output missing PORT section"; exit 1; }
           INFO_OUT="${{ steps.test_info_tls.outputs.info_tls_out }}"
           ! grep -qE 'ERROR: Script execution failed|stack traceback:' "$INFO_OUT" \

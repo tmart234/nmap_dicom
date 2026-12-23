@@ -4,8 +4,8 @@
 -- Implements the DICOM Upper Layer protocol (PS3.8) and core DIMSE
 -- services (PS3.7), including A-ASSOCIATE negotiation, P-DATA-TF PDU
 -- encoding/parsing, dataset encoding/parsing (Implicit VR LE, Explicit
--- VR LE/BE), implementation identification, and private-tag/polyglot
--- payload inspection.
+-- VR LE/BE), implementation identification, and embedded payload
+-- inspection across private tags and EncapsulatedDocument elements.
 --
 -- Preserves the legacy API (start_connection, send, receive,
 -- pdu_header_encode, associate, send_pdata) alongside the DIMSE and
@@ -15,8 +15,9 @@
 -- @args dicom.called_aet  Called Application Entity Title. Default: ANY-SCP
 -- @args dicom.calling_aet Calling Application Entity Title. Default: ECHOSCU
 -- @args dicom.tls         Force transport: "true" for DICOM-over-TLS,
---                         "false" for plain TCP. When unset, follows Nmap
---                         -sV tunnel detection if a port table is given.
+--                         "false" for plain TCP. When unset, auto-enables
+--                         TLS for -sV SSL tunnels, port 2762, or the
+--                         dicom-tls service.
 --
 -- @author Paulino Calderon <paulino@calderonpale.com>
 -- @author Tyler M <tmart234()gmail.com>
@@ -24,13 +25,14 @@
 -- @copyright Same as Nmap--See https://nmap.org/book/man-legal.html
 ---
 
-local nmap   = require "nmap"
-local stdnse = require "stdnse"
-local string = require "string"
-local table  = require "table"
-local math   = require "math"
-local io     = require "io"
-local os     = require "os"
+local coroutine = require "coroutine"
+local io        = require "io"
+local math      = require "math"
+local nmap      = require "nmap"
+local os        = require "os"
+local stdnse    = require "stdnse"
+local string    = require "string"
+local table     = require "table"
 
 _ENV = stdnse.module("dicom", stdnse.seeall)
 
@@ -181,48 +183,6 @@ PC_RESULT_NAMES = {
   [2] = "no-reason",
   [3] = "abstract-syntax-not-supported",
   [4] = "transfer-syntaxes-not-supported",
-}
-
----
--- A-ASSOCIATE-RJ Result field values (PS3.8 Table 9-21).
--- @class table
--- @name ASSOC_RJ_RESULT
-ASSOC_RJ_RESULT = {
-  [1] = "rejected-permanent",
-  [2] = "rejected-transient",
-}
-
----
--- A-ASSOCIATE-RJ Source field values (PS3.8 Table 9-21).
--- @class table
--- @name ASSOC_RJ_SOURCE
-ASSOC_RJ_SOURCE = {
-  [1] = "DICOM-UL-service-user",
-  [2] = "DICOM-UL-service-provider-ACSE",
-  [3] = "DICOM-UL-service-provider-Presentation",
-}
-
----
--- A-ASSOCIATE-RJ Reason/Diag field values, keyed by Source and then by
--- Reason (PS3.8 Table 9-21).
--- @class table
--- @name ASSOC_RJ_REASON
-ASSOC_RJ_REASON = {
-  [1] = {
-    [1] = "no-reason-given",
-    [2] = "application-context-not-supported",
-    [3] = "calling-AE-title-not-recognized",
-    [7] = "called-AE-title-not-recognized",
-  },
-  [2] = {
-    [1] = "no-reason-given",
-    [2] = "protocol-version-not-supported",
-  },
-  [3] = {
-    [0] = "reserved",
-    [1] = "temporary-congestion",
-    [2] = "local-limit-exceeded",
-  },
 }
 
 --- DICOM Application Context Name UID (PS3.7).
@@ -447,10 +407,11 @@ function build_assoc_rq(called_ae, calling_ae, sop_classes, max_pdu,
   called_ae  = pad_str(called_ae  or "ANY-SCP",   16)
   calling_ae = pad_str(calling_ae or "ECHOSCU",    16)
 
-  local reserved_32 = string.rep("\x00", 32)
-  local body = string.pack(">I2 I2", 0x0001, 0x0000)
-             .. called_ae .. calling_ae .. reserved_32
-  body = body .. mk_item(0x10, APP_CTX_UID)
+  local parts = {
+    string.pack(">I2 I2", 0x0001, 0x0000),
+    called_ae, calling_ae, string.rep("\x00", 32),
+    mk_item(0x10, APP_CTX_UID),
+  }
 
   for i, sop in ipairs(sop_classes) do
     local pctx_id = (2 * i - 1)
@@ -460,13 +421,14 @@ function build_assoc_rq(called_ae, calling_ae, sop_classes, max_pdu,
       break
     end
     if type(sop) == "table" then
-      body = body .. mk_pres_ctx(pctx_id, sop.abstract_syntax,
+      parts[#parts + 1] = mk_pres_ctx(pctx_id, sop.abstract_syntax,
           sop.transfer_syntaxes)
     else
-      body = body .. mk_pres_ctx(pctx_id, sop, transfer_uids)
+      parts[#parts + 1] = mk_pres_ctx(pctx_id, sop, transfer_uids)
     end
   end
-  body = body .. mk_user_info(max_pdu, roles)
+  parts[#parts + 1] = mk_user_info(max_pdu, roles)
+  local body = table.concat(parts)
 
   return string.pack(">B B I4", PDU_CODES.ASSOCIATE_REQUEST, 0x00, #body)
       .. body
@@ -610,13 +572,10 @@ end
 -- @param data  Raw P-DATA-TF PDU bytes
 -- @return cmd_bytes, dataset_bytes, cmd_complete, ds_complete, pctx_id
 function parse_pdata(data)
-  local cmd_bytes     = ""
-  local dataset_bytes = ""
-  local cmd_complete  = false
-  local ds_complete   = false
-  local pctx_id       = nil
+  local cmd_parts, ds_parts = {}, {}
+  local cmd_complete, ds_complete, pctx_id = false, false, nil
   if not data or #data < 6 then
-    return cmd_bytes, dataset_bytes, cmd_complete, ds_complete, pctx_id
+    return "", "", cmd_complete, ds_complete, pctx_id
   end
 
   local pos = 1
@@ -638,26 +597,30 @@ function parse_pdata(data)
       local pdv_frag = pdu_data:sub(ppos + 6, ppos + 3 + pdv_len)
       ppos = ppos + 4 + pdv_len
 
-      -- PS3.8 section 9.3.5.1:
-      --   Bit 0 = 1 -> command, Bit 0 = 0 -> dataset
-      --   Bit 1 = 1 -> last fragment
+      -- PS3.8 9.3.5.1: bit 0 = 1 (cmd) / 0 (data), bit 1 = 1 (last fragment)
       if pdv_mch and (pdv_mch & 0x01) == 0x01 then
-        cmd_bytes = cmd_bytes .. pdv_frag
+        cmd_parts[#cmd_parts + 1] = pdv_frag
         cmd_complete = (pdv_mch & 0x02) == 0x02
-        pctx_id = pdv_pcid            -- command PDV context wins
+        pctx_id = pdv_pcid
       else
-        dataset_bytes = dataset_bytes .. pdv_frag
+        ds_parts[#ds_parts + 1] = pdv_frag
         ds_complete = (pdv_mch & 0x02) == 0x02
         if pctx_id == nil then pctx_id = pdv_pcid end
       end
     end
   end
-  return cmd_bytes, dataset_bytes, cmd_complete, ds_complete, pctx_id
+  return table.concat(cmd_parts), table.concat(ds_parts),
+      cmd_complete, ds_complete, pctx_id
 end
 
 -----------------------------------------------------------------------
 -- 6. DATA ELEMENT ENCODING
 -----------------------------------------------------------------------
+
+-- Binary VRs that require NUL padding (PS3.5 Table 6.2-1) and hex rendering.
+local BINARY_VRS = {
+  OB = true, OW = true, OF = true, OD = true, OL = true, OV = true,
+}
 
 --- Check whether a DICOM group number is a Private Tag group (PS3.5 7.8).
 -- Private groups have an odd group number > 0x0007 (excluding 0xFFFE/0xFFFF).
@@ -679,6 +642,23 @@ local function default_vr(group, elem, vr)
   return "UN"
 end
 
+-- Pack an element's raw value bytes with VR-appropriate even-length padding.
+local function pack_elem_value(vr, val, endian)
+  if val == nil or val == "" then return "" end
+  if type(val) == "number" then
+    if vr == "US" then return string.pack(endian .. "I2", val) end
+    if vr == "UL" then return string.pack(endian .. "I4", val) end
+    if vr == "SS" then return string.pack(endian .. "i2", val) end
+    if vr == "SL" then return string.pack(endian .. "i4", val) end
+  end
+  local bytes = tostring(val)
+  if #bytes % 2 ~= 0 then
+    local pad = (vr == "UI" or vr == "UN" or BINARY_VRS[vr]) and "\x00" or " "
+    bytes = bytes .. pad
+  end
+  return bytes
+end
+
 --- Encode a single DICOM element in Implicit VR Little Endian (PS3.5 7.1.2).
 -- @param group  Group number (0x0000, 0x0008, 0x0010, or odd private group)
 -- @param elem   Element number
@@ -687,23 +667,8 @@ end
 -- @return Encoded element bytes
 function implicit_elem(group, elem, vr, val)
   vr = default_vr(group, elem, vr)
-  local tag_bytes = pack_le(group, 2) .. pack_le(elem, 2)
-  local val_bytes
-  if val == nil or val == "" then
-    val_bytes = ""
-  elseif vr == "US" and type(val) == "number" then
-    val_bytes = pack_le(val, 2)
-  elseif vr == "UL" and type(val) == "number" then
-    val_bytes = pack_le(val, 4)
-  elseif vr == "UI" or vr == "OB" or vr == "UN" then
-    val_bytes = tostring(val)
-    if #val_bytes % 2 ~= 0 then val_bytes = val_bytes .. "\x00" end
-  else
-    -- CS, LO, SH, DA, TM, PN, IS, etc.
-    val_bytes = tostring(val)
-    if #val_bytes % 2 ~= 0 then val_bytes = val_bytes .. " " end
-  end
-  return tag_bytes .. pack_le(#val_bytes, 4) .. val_bytes
+  local val_bytes = pack_elem_value(vr, val, "<")
+  return string.pack("<I2I2I4", group, elem, #val_bytes) .. val_bytes
 end
 
 --- Encode a single DICOM element in Explicit VR (PS3.5 section 7.1.1).
@@ -718,35 +683,14 @@ end
 function explicit_elem(group, elem, vr, val, endian)
   vr = default_vr(group, elem, vr)
   endian = endian or "<"
+  local val_bytes = pack_elem_value(vr, val, endian)
   local tag_bytes = string.pack(endian .. "I2I2", group, elem)
-  local val_bytes
-  if val == nil or val == "" then
-    val_bytes = ""
-  elseif vr == "US" and type(val) == "number" then
-    val_bytes = string.pack(endian .. "I2", val)
-  elseif vr == "UL" and type(val) == "number" then
-    val_bytes = string.pack(endian .. "I4", val)
-  elseif vr == "SS" and type(val) == "number" then
-    val_bytes = string.pack(endian .. "i2", val)
-  elseif vr == "SL" and type(val) == "number" then
-    val_bytes = string.pack(endian .. "i4", val)
-  elseif vr == "UI" or vr == "OB" or vr == "UN" then
-    val_bytes = tostring(val)
-    if #val_bytes % 2 ~= 0 then val_bytes = val_bytes .. "\x00" end
-  else
-    val_bytes = tostring(val)
-    if #val_bytes % 2 ~= 0 then val_bytes = val_bytes .. " " end
-  end
-
   if LONG_VRS[vr] then
-    -- Long format: tag(4) + VR(2) + reserved(2) + length(4) + value
     return tag_bytes .. vr .. string.pack(endian .. "I2I4", 0, #val_bytes)
         .. val_bytes
-  else
-    -- Short format: tag(4) + VR(2) + length(2) + value
-    return tag_bytes .. vr .. string.pack(endian .. "I2", #val_bytes)
-        .. val_bytes
   end
+  return tag_bytes .. vr .. string.pack(endian .. "I2", #val_bytes)
+      .. val_bytes
 end
 
 --- Encode a single element using the specified transfer syntax.
@@ -761,31 +705,31 @@ function encode_element(group, elem, vr, val, transfer_syntax)
     return implicit_elem(group, elem, vr, val)
   elseif transfer_syntax == TRANSFER_SYNTAX.EXPLICIT_BE then
     return explicit_elem(group, elem, vr, val, ">")
-  else
-    return explicit_elem(group, elem, vr, val, "<")
   end
+  return explicit_elem(group, elem, vr, val, "<")
 end
 
 --- Encode a dataset (list of tag definitions) using the specified TS.
 -- Each tag is {group=N, elem=N, vr="XX", value=...}.
--- Tags are sorted by (group, elem) automatically.
+-- Tags are sorted by (group, elem) without mutating the caller's list.
 -- @param tags            List of tag tables
 -- @param transfer_syntax Transfer syntax UID (default: Explicit VR LE)
 -- @return Encoded dataset bytes
 function encode_dataset(tags, transfer_syntax)
   transfer_syntax = transfer_syntax or TRANSFER_SYNTAX.EXPLICIT_LE
-
-  -- Sort by (group, elem) -- DICOM requires ascending order
-  table.sort(tags, function(a, b)
+  local sorted = {}
+  for i = 1, #tags do sorted[i] = tags[i] end
+  table.sort(sorted, function(a, b)
     if a.group == b.group then return a.elem < b.elem end
     return a.group < b.group
   end)
 
-  local ds = ""
-  for _, t in ipairs(tags) do
-    ds = ds .. encode_element(t.group, t.elem, t.vr, t.value, transfer_syntax)
+  local parts = {}
+  for _, t in ipairs(sorted) do
+    parts[#parts + 1] = encode_element(
+        t.group, t.elem, t.vr, t.value, transfer_syntax)
   end
-  return ds
+  return table.concat(parts)
 end
 
 -----------------------------------------------------------------------
@@ -821,18 +765,9 @@ function parse_command_set(cmd_bytes)
   return elements
 end
 
--- Binary VRs whose private payloads should be rendered as hex rather than
--- stripped of NUL bytes and treated as ASCII text.
-local BINARY_VRS = {
-  OB = true, OW = true, OF = true, OD = true, OL = true, OV = true,
-}
-
--- Threshold in bytes for flagging oversized binary private elements.
-local DEFAULT_MAX_PRIVATE_BLOB = 4096
-
--- Weak-keyed cache mapping parsed dataset tables to private-element metadata
--- ({ raw_len, vr, signature, sig_kind }) captured prior to hex truncation.
-local PRIVATE_META_CACHE = setmetatable({}, { __mode = "k" })
+-- Weak-keyed cache mapping parsed dataset tables to private-tag and
+-- EncapsulatedDocument metadata captured prior to hex truncation.
+local PAYLOAD_META_CACHE = setmetatable({}, { __mode = "k" })
 
 local MACHO_MAGICS = {
   ["\xFE\xED\xFA\xCE"] = true,
@@ -841,342 +776,327 @@ local MACHO_MAGICS = {
   ["\xCF\xFA\xED\xFE"] = true,
 }
 
-local function hex_preview(raw, max_bytes)
+local ENCAP_TEXT_SOPS = {
+  ["1.2.840.10008.5.1.4.1.1.104.4"] = true,  -- Encapsulated OBJ
+  ["1.2.840.10008.5.1.4.1.1.104.5"] = true,  -- Encapsulated MTL
+}
+
+local function hex_preview(raw, max_bytes, total_len)
   local hex = {}
   local n = math.min(#raw, max_bytes or 32)
   for i = 1, n do hex[#hex + 1] = string.format("%02X", raw:byte(i)) end
-  return "0x" .. table.concat(hex) .. (#raw > n and "..." or "")
+  local len = total_len or #raw
+  return "0x" .. table.concat(hex) .. (len > n and "..." or "")
 end
 
---- Inspect raw bytes for embedded executable, archive, script, or oversized
--- binary private-element payloads before hex truncation.
--- Flags MZ/PE executables (CVE-2019-11687), ELF, Mach-O, ZIP/JAR, PDF,
--- shebang scripts (#!), and oversized binary private elements (OB/OW/UN).
--- @param data           Raw element or preamble bytes
--- @param vr             Optional DICOM VR string ("OB", "OW", "UN", etc.)
--- @param max_blob_bytes Optional byte threshold for oversized binary elements
---                       (default: 4096; pass 0 to disable size check)
--- @return signature (string or nil), kind ("magic" or "oversized" or nil)
-function detect_payload_signature(data, vr, max_blob_bytes)
-  if type(data) ~= "string" or #data < 2 then return nil end
+-- Inspect raw element bytes for embedded executable, archive, or script
+-- magic headers (magic-only: never flags benign clinical binary blobs by
+-- size alone).
+local function detect_payload_signature(head, ds_bytes, data_start, vlen,
+    allow_pdf)
+  if type(head) ~= "string" or #head < 2 then return nil end
+  local len = vlen or #head
 
-  -- PE / DOS executable (CVE-2019-11687)
-  if data:sub(1, 2) == "MZ" and #data >= 64 then
-    local e_lfanew = string.unpack("<I4", data, 61)
-    if e_lfanew >= 0x40 and e_lfanew + 4 <= #data
-        and data:sub(e_lfanew + 1, e_lfanew + 4) == "PE\0\0" then
-      return "PE executable (MZ/PE, CVE-2019-11687)", "magic"
-    elseif data:find("PE\0\0", 1, true)
-        or data:find("This program ", 1, true)
+  if head:sub(1, 2) == "MZ" and len >= 64 and #head >= 64 then
+    local e_lfanew = string.unpack("<I4", head, 61)
+    local pe_ok = false
+    if e_lfanew >= 0x40 and e_lfanew + 4 <= len then
+      if ds_bytes and data_start then
+        local pe_off = data_start + e_lfanew
+        if pe_off + 3 <= #ds_bytes then
+          pe_ok = (ds_bytes:sub(pe_off, pe_off + 3) == "PE\0\0")
+        end
+      elseif e_lfanew + 4 <= #head then
+        pe_ok = (head:sub(e_lfanew + 1, e_lfanew + 4) == "PE\0\0")
+      end
+    end
+    if pe_ok then
+      return "Embedded PE executable (MZ/PE)", "magic"
+    elseif head:find("PE\0\0", 1, true)
+        or head:find("This program ", 1, true)
         or (e_lfanew >= 0x40 and e_lfanew <= 0x100000
             and (e_lfanew % 4) == 0) then
-      return "DOS/PE header (MZ, CVE-2019-11687)", "magic"
+      return "Embedded DOS/PE header (MZ)", "magic"
     end
   end
 
-  if #data >= 4 then
-    local m4 = data:sub(1, 4)
+  if #head >= 4 then
+    local m4 = head:sub(1, 4)
     if m4 == "\x7fELF" then
       return "ELF executable", "magic"
     elseif MACHO_MAGICS[m4] then
       return "Mach-O executable", "magic"
-    elseif m4 == "\xCA\xFE\xBA\xBE" and #data >= 8 then
-      local nfat = string.unpack(">I4", data, 5)
+    elseif m4 == "\xCA\xFE\xBA\xBE" and #head >= 8 then
+      local nfat = string.unpack(">I4", head, 5)
       if nfat >= 1 and nfat <= 20 then
         return "Mach-O universal binary", "magic"
       end
     elseif m4 == "PK\x03\x04" then
       return "ZIP/JAR archive", "magic"
-    elseif #data >= 5 and data:sub(1, 5) == "%PDF-" then
+    elseif not allow_pdf and #head >= 5 and head:sub(1, 5) == "%PDF-" then
       return "PDF document", "magic"
     end
   end
 
-  if data:sub(1, 2) == "#!" and data:match("^#!%s*/[%w%._%-/]+") then
+  if head:sub(1, 2) == "#!" and head:match("^#!%s*/[%w%._%-/]+") then
     return "script (shebang)", "magic"
-  end
-
-  local limit = max_blob_bytes
-  if limit == nil then limit = DEFAULT_MAX_PRIVATE_BLOB end
-  if limit > 0 and #data >= limit then
-    local bin_vr = (vr == "OB" or vr == "OW" or vr == "UN")
-    if bin_vr or (vr == nil and data:find("[^\32-\126\r\n\t]")) then
-      return string.format("oversized binary element (%d bytes)", #data),
-          "oversized"
-    end
   end
 
   return nil
 end
 
---- Inspect a DICOM Part 10 128-byte preamble for polyglot executable or
--- embedded archive/script headers (such as CVE-2019-11687 PE/DICOM files).
--- @param data Raw Part 10 DICOM file bytes (at least 132 bytes with "DICM")
--- @return signature (string or nil), kind ("magic" or nil)
-function inspect_part10_preamble(data)
-  if type(data) ~= "string" or #data < 132
-      or data:sub(129, 132) ~= "DICM" then
+-- Inspect EncapsulatedDocument (0042,0011): always flag embedded executables,
+-- archives, or scripts, and flag payloads that are not standard clinical
+-- PDF, CDA XML, STL, or OBJ/MTL documents.
+local function check_encapsulated_doc(head, ds_bytes, data_start, vlen,
+    sop_uid)
+  local sig, skind = detect_payload_signature(
+      head, ds_bytes, data_start, vlen, true)
+  if sig then return sig, skind end
+
+  -- Legitimate Encapsulated PDF
+  if head:match("^%s*%%PDF%-") then return nil end
+  -- Legitimate Encapsulated CDA (XML, optional UTF-8 BOM)
+  local xml_head = head:gsub("^\xEF\xBB\xBF", "")
+  if xml_head:match("^%s*<%?xml")
+      or xml_head:match("^%s*<ClinicalDocument") then
     return nil
   end
-  local pre = data:sub(1, 128)
-  if not pre:find("[^%z]") then
+  -- Legitimate Encapsulated STL (ASCII or 84 + 50*N binary)
+  if head:match("^solid%s") then return nil end
+  if vlen >= 84 and #head >= 84 then
+    local tri = string.unpack("<I4", head, 81)
+    if 84 + tri * 50 == vlen then return nil end
+  end
+  -- Legitimate Encapsulated OBJ / MTL text
+  if sop_uid and ENCAP_TEXT_SOPS[sop_uid]
+      and not head:find("[^\32-\126\r\n\t%z]") then
     return nil
   end
-  if pre:sub(1, 2) == "MZ" then
-    local e_lfanew = string.unpack("<I4", pre, 61)
-    if e_lfanew >= 0x40 and e_lfanew + 4 <= #data
-        and data:sub(e_lfanew + 1, e_lfanew + 4) == "PE\0\0" then
-      return "PE/DICOM polyglot (CVE-2019-11687)", "magic"
-    end
-  end
-  return detect_payload_signature(pre, "OB", 0)
+  return "Unexpected non-PDF/CDA/STL EncapsulatedDocument payload", "unexpected"
 end
 
 -- Format a raw element value as a clean string. Standard (even-group) tags
 -- keep the exact string normalization used across all upstream scripts;
--- private (odd-group) tags decode binary numeric VRs and render binary
--- UN/OB/OW payloads as hex.
-local function format_elem_value(raw, vr, group, endian)
+-- private (odd-group) tags decode numeric VRs and render binary payloads
+-- as hex.
+local function format_elem_value(raw, vr, group, endian, total_len)
   if not is_private_tag(group) then
     return raw:gsub("%z", ""):gsub("%s+$", "")
   end
-  if #raw == 0 then return "" end
+  local len = total_len or #raw
+  if len == 0 then return "" end
   local e = endian or "<"
-  if vr == "US" and #raw == 2 then
-    return tostring((string.unpack(e .. "I2", raw)))
-  elseif vr == "UL" and #raw == 4 then
-    return tostring((string.unpack(e .. "I4", raw)))
-  elseif vr == "SS" and #raw == 2 then
-    return tostring((string.unpack(e .. "i2", raw)))
-  elseif vr == "SL" and #raw == 4 then
-    return tostring((string.unpack(e .. "i4", raw)))
-  elseif vr == "FL" and #raw == 4 then
-    return tostring((string.unpack(e .. "f", raw)))
-  elseif vr == "FD" and #raw == 8 then
-    return tostring((string.unpack(e .. "d", raw)))
+  if len == #raw then
+    if vr == "US" and len == 2 then
+      return tostring((string.unpack(e .. "I2", raw)))
+    elseif vr == "UL" and len == 4 then
+      return tostring((string.unpack(e .. "I4", raw)))
+    elseif vr == "SS" and len == 2 then
+      return tostring((string.unpack(e .. "i2", raw)))
+    elseif vr == "SL" and len == 4 then
+      return tostring((string.unpack(e .. "i4", raw)))
+    elseif vr == "FL" and len == 4 then
+      return tostring((string.unpack(e .. "f", raw)))
+    elseif vr == "FD" and len == 8 then
+      return tostring((string.unpack(e .. "d", raw)))
+    end
   end
   -- Per PS3.5 section 6.2, at most one trailing NUL is valid padding for
   -- UI/UN; embedded NULs, all-NUL buffers, or binary VRs are raw bytes.
   local is_binary = BINARY_VRS[vr]
-    or raw:find("^%z+$") ~= nil
-    or (#raw > 1 and raw:sub(1, #raw - 1):find("%z") ~= nil)
+      or raw:find("^%z+$") ~= nil
+      or (#raw > 1 and raw:sub(1, #raw - 1):find("%z") ~= nil)
   local cleaned = raw:gsub("%z+$", ""):gsub("%s+$", "")
   if is_binary or cleaned:find("[^\32-\126\r\n\t]") then
-    return hex_preview(raw, 32)
+    return hex_preview(raw, 32, len)
   end
-  return cleaned
+  return len > #raw and (cleaned:sub(1, 64) .. "...") or cleaned
 end
 
-local function record_private_meta(meta, key, raw, vr)
-  if #raw == 0 then return end
-  local sig, sig_kind = detect_payload_signature(raw, vr)
-  meta[key] = {
-    raw_len   = #raw,
-    vr        = vr,
-    signature = sig,
-    sig_kind  = sig_kind,
-  }
-end
-
---- Parse Implicit VR LE dataset bytes into tag -> string table.
--- @param ds_bytes  Raw dataset bytes
--- @return elements ({ "GGGG,EEEE" -> cleaned_string }),
---         private_meta ({ "GGGG,EEEE" -> {raw_len, vr, signature, sig_kind} })
-function parse_dataset_implicit(ds_bytes)
-  local elements = {}
-  local private_meta = {}
-  local pos = 1
-  while pos <= #ds_bytes - 7 do
-    local group = string.unpack("<I2", ds_bytes, pos)
-    local elem  = string.unpack("<I2", ds_bytes, pos + 2)
-    local vlen  = string.unpack("<I4", ds_bytes, pos + 4)
-
-    -- Undefined-length sequences (0xFFFFFFFF): skip to delimitation (PS3.5)
-    if vlen == 0xFFFFFFFF then
-      pos = pos + 8
-      local depth = 1
-      while pos <= #ds_bytes - 7 and depth > 0 do
-        local g2 = string.unpack("<I2", ds_bytes, pos)
-        local e2 = string.unpack("<I2", ds_bytes, pos + 2)
-        local l2 = string.unpack("<I4", ds_bytes, pos + 4)
-        if g2 == 0xFFFE and (e2 == 0xE0DD or e2 == 0xE00D) then
-          depth = depth - 1
-          pos = pos + 8
-        elseif l2 == 0xFFFFFFFF then
+-- Skip an undefined-length sequence or encapsulated pixel fragment stream
+-- (PS3.5 sections 6.2.2 and 7.5), returning the next byte position.
+local function skip_undef_seq(ds_bytes, pos, seq_implicit, endian)
+  local s2 = seq_implicit and "<I2" or (endian .. "I2")
+  local s4 = seq_implicit and "<I4" or (endian .. "I4")
+  local depth = 1
+  while pos + 7 <= #ds_bytes and depth > 0 do
+    local g2 = string.unpack(s2, ds_bytes, pos)
+    local e2 = string.unpack(s2, ds_bytes, pos + 2)
+    if g2 == 0xFFFE then
+      local l2 = string.unpack(s4, ds_bytes, pos + 4)
+      if e2 == 0xE0DD or e2 == 0xE00D then
+        depth = depth - 1
+        pos = pos + 8
+      elseif e2 == 0xE000 then
+        if l2 == 0xFFFFFFFF then
           depth = depth + 1
           pos = pos + 8
         else
-          if pos + 7 + l2 > #ds_bytes + 1 then
-            pos = #ds_bytes + 1
-            break
-          end
+          if pos + 7 + l2 > #ds_bytes + 1 then return #ds_bytes + 1 end
           pos = pos + 8 + l2
         end
+      else
+        pos = pos + 8
+      end
+    elseif seq_implicit then
+      local l2 = string.unpack("<I4", ds_bytes, pos + 4)
+      if l2 == 0xFFFFFFFF then
+        depth = depth + 1
+        pos = pos + 8
+      else
+        if pos + 7 + l2 > #ds_bytes + 1 then return #ds_bytes + 1 end
+        pos = pos + 8 + l2
       end
     else
-      if pos + 7 + vlen > #ds_bytes + 1 then break end
-      local raw = ds_bytes:sub(pos + 8, pos + 7 + vlen)
-      pos = pos + 8 + vlen
-      local key = string.format("%04X,%04X", group, elem)
-      if is_private_tag(group) then
-        record_private_meta(private_meta, key, raw, nil)
+      local vr2 = ds_bytes:sub(pos + 4, pos + 5)
+      local l2, dstart
+      if not KNOWN_VRS[vr2] then
+        -- Hybrid Implicit-VR element inside SQ item (legacy SCP quirk)
+        l2 = string.unpack(s4, ds_bytes, pos + 4)
+        dstart = pos + 8
+      elseif LONG_VRS[vr2] then
+        if pos + 11 > #ds_bytes then return #ds_bytes + 1 end
+        l2 = string.unpack(s4, ds_bytes, pos + 8)
+        dstart = pos + 12
+      else
+        l2 = string.unpack(s2, ds_bytes, pos + 6)
+        dstart = pos + 8
       end
-      elements[key] = format_elem_value(raw, nil, group, "<")
+      if l2 == 0xFFFFFFFF then
+        depth = depth + 1
+        pos = dstart
+      else
+        if dstart + l2 - 1 > #ds_bytes then return #ds_bytes + 1 end
+        pos = dstart + l2
+      end
     end
   end
-  PRIVATE_META_CACHE[elements] = private_meta
-  return elements, private_meta
+  return pos
 end
 
---- Parse Explicit VR dataset bytes into tag -> string table.
--- Handles both short-format and long-format VRs per PS3.5 section 7.1.1,
--- and supports both Little Endian (default) and Big Endian (endian=">").
--- @param ds_bytes  Raw dataset bytes
--- @param endian    Optional byte order: "<" (default, LE) or ">" (BE)
--- @return elements ({ "GGGG,EEEE" -> cleaned_string }),
---         private_meta ({ "GGGG,EEEE" -> {raw_len, vr, signature, sig_kind} })
-function parse_dataset_explicit(ds_bytes, endian)
-  local e = (endian == ">") and ">" or "<"
+-- Shared DICOM dataset walker supporting Implicit VR LE and Explicit VR LE/BE.
+-- Pass opts.skip_pixel_data = true to skip group 7FE0 in O(1) without copying.
+local function walk_dataset(ds_bytes, implicit, endian, opts)
+  local e = (not implicit and endian == ">") and ">" or "<"
   local i2_fmt = e .. "I2"
   local i4_fmt = e .. "I4"
+  local skip_px = opts and opts.skip_pixel_data == true
   local elements = {}
-  local private_meta = {}
+  local meta = {}
   local pos = 1
+
   while pos + 3 <= #ds_bytes do
     local group = string.unpack(i2_fmt, ds_bytes, pos)
     local elem  = string.unpack(i2_fmt, ds_bytes, pos + 2)
+    local vr, vlen, data_start
 
-    -- Sequence/item delimiters (group FFFE)
     if group == 0xFFFE then
       if pos + 7 > #ds_bytes then break end
-      if elem == 0xE0DD then pos = pos + 8                 -- Seq delimitation
-      elseif elem == 0xE00D then pos = pos + 8             -- Item delimitation
-      elseif elem == 0xE000 then                           -- Item
-        local l = string.unpack(i4_fmt, ds_bytes, pos + 4)
-        if l == 0xFFFFFFFF then pos = pos + 8 else pos = pos + 8 + l end
-      else pos = pos + 8 end
+      local l = string.unpack(i4_fmt, ds_bytes, pos + 4)
+      if elem == 0xE000 and l ~= 0xFFFFFFFF then
+        pos = pos + 8 + l
+      else
+        pos = pos + 8
+      end
       goto continue
     end
 
-    -- Need VR bytes
-    if pos + 5 > #ds_bytes then break end
-    local vr = ds_bytes:sub(pos + 4, pos + 5)
-    if not KNOWN_VRS[vr] then break end
-
-    local vlen, data_start
-    if LONG_VRS[vr] then
-      -- Long: tag(4) + VR(2) + reserved(2) + length(4) = 12
-      if pos + 11 > #ds_bytes then break end
-      vlen = string.unpack(i4_fmt, ds_bytes, pos + 8)
-      data_start = pos + 12
-    else
-      -- Short: tag(4) + VR(2) + length(2) = 8
+    if implicit then
       if pos + 7 > #ds_bytes then break end
-      vlen = string.unpack(i2_fmt, ds_bytes, pos + 6)
+      vlen = string.unpack("<I4", ds_bytes, pos + 4)
       data_start = pos + 8
+    else
+      if pos + 5 > #ds_bytes then break end
+      vr = ds_bytes:sub(pos + 4, pos + 5)
+      if not KNOWN_VRS[vr] then break end
+      if LONG_VRS[vr] then
+        if pos + 11 > #ds_bytes then break end
+        vlen = string.unpack(i4_fmt, ds_bytes, pos + 8)
+        data_start = pos + 12
+      else
+        if pos + 7 > #ds_bytes then break end
+        vlen = string.unpack(i2_fmt, ds_bytes, pos + 6)
+        data_start = pos + 8
+      end
     end
 
-    -- Undefined-length sequences/fragments (PS3.5 sections 6.2.2 and 7.5).
-    -- Per PS3.5 section 6.2.2, an undefined-length UN element is a Sequence of
-    -- Items encoded in Implicit VR Little Endian regardless of the surrounding
-    -- Explicit VR transfer syntax.
     if vlen == 0xFFFFFFFF then
-      pos = data_start
-      local depth = 1
-      if vr == "UN" then
-        while pos + 7 <= #ds_bytes and depth > 0 do
-          local g2 = string.unpack("<I2", ds_bytes, pos)
-          local e2 = string.unpack("<I2", ds_bytes, pos + 2)
-          local l2 = string.unpack("<I4", ds_bytes, pos + 4)
-          if g2 == 0xFFFE and (e2 == 0xE0DD or e2 == 0xE00D) then
-            depth = depth - 1
-            pos = pos + 8
-          elseif l2 == 0xFFFFFFFF then
-            depth = depth + 1
-            pos = pos + 8
-          else
-            if pos + 7 + l2 > #ds_bytes + 1 then
-              pos = #ds_bytes + 1
-              break
-            end
-            pos = pos + 8 + l2
-          end
-        end
-      else
-        while pos + 7 <= #ds_bytes and depth > 0 do
-          local g2 = string.unpack(i2_fmt, ds_bytes, pos)
-          local e2 = string.unpack(i2_fmt, ds_bytes, pos + 2)
-          if g2 == 0xFFFE then
-            local l2 = string.unpack(i4_fmt, ds_bytes, pos + 4)
-            if e2 == 0xE0DD or e2 == 0xE00D then
-              depth = depth - 1
-              pos = pos + 8
-            elseif e2 == 0xE000 then
-              if l2 == 0xFFFFFFFF then
-                depth = depth + 1
-                pos = pos + 8
-              else
-                if pos + 7 + l2 > #ds_bytes + 1 then
-                  pos = #ds_bytes + 1
-                  break
-                end
-                pos = pos + 8 + l2
-              end
-            else
-              pos = pos + 8
-            end
-          else
-            local vr2 = ds_bytes:sub(pos + 4, pos + 5)
-            local l2, dstart
-            if not KNOWN_VRS[vr2] then
-              -- Hybrid Implicit-VR element inside SQ item (legacy SCP quirk)
-              l2 = string.unpack(i4_fmt, ds_bytes, pos + 4)
-              dstart = pos + 8
-            elseif LONG_VRS[vr2] then
-              if pos + 11 > #ds_bytes then pos = #ds_bytes + 1; break end
-              l2 = string.unpack(i4_fmt, ds_bytes, pos + 8)
-              dstart = pos + 12
-            else
-              l2 = string.unpack(i2_fmt, ds_bytes, pos + 6)
-              dstart = pos + 8
-            end
-            if l2 == 0xFFFFFFFF then
-              depth = depth + 1
-              pos = dstart
-            else
-              if dstart + l2 - 1 > #ds_bytes then
-                pos = #ds_bytes + 1
-                break
-              end
-              pos = dstart + l2
-            end
-          end
-        end
-      end
+      -- Per PS3.5 section 6.2.2, undefined-length UN is Implicit VR LE.
+      pos = skip_undef_seq(ds_bytes, data_start, implicit or (vr == "UN"), e)
     else
       if data_start + vlen - 1 > #ds_bytes then break end
-      local raw = ds_bytes:sub(data_start, data_start + vlen - 1)
-      pos = data_start + vlen
-      local key = string.format("%04X,%04X", group, elem)
-      if is_private_tag(group) then
-        record_private_meta(private_meta, key, raw, vr)
+      if skip_px and group == 0x7FE0 then
+        pos = data_start + vlen
+      else
+        local key = string.format("%04X,%04X", group, elem)
+        local is_priv = is_private_tag(group)
+        local is_encap = (group == 0x0042 and elem == 0x0011)
+        if is_priv or is_encap then
+          local head_len = math.min(vlen, 4096)
+          local head = ds_bytes:sub(data_start, data_start + head_len - 1)
+          if vlen > 0 then
+            local sig, skind, label
+            if is_priv then
+              sig, skind = detect_payload_signature(
+                  head, ds_bytes, data_start, vlen, false)
+            else
+              sig, skind = check_encapsulated_doc(
+                  head, ds_bytes, data_start, vlen, elements["0008,0016"])
+              label = "EncapsulatedDocument"
+            end
+            if is_priv or sig then
+              meta[key] = {
+                raw_len   = vlen,
+                vr        = vr,
+                signature = sig,
+                sig_kind  = skind,
+                label     = label,
+              }
+            end
+          end
+          elements[key] = is_priv
+              and format_elem_value(head, vr, group, e, vlen)
+              or hex_preview(head, 32, vlen)
+        else
+          local raw = ds_bytes:sub(data_start, data_start + vlen - 1)
+          elements[key] = raw:gsub("%z", ""):gsub("%s+$", "")
+        end
+        pos = data_start + vlen
       end
-      elements[key] = format_elem_value(raw, vr, group, e)
     end
 
     ::continue::
   end
-  PRIVATE_META_CACHE[elements] = private_meta
-  return elements, private_meta
+
+  PAYLOAD_META_CACHE[elements] = meta
+  return elements, meta
+end
+
+--- Parse Implicit VR LE dataset bytes into a tag -> string table.
+-- @param ds_bytes Raw dataset bytes
+-- @param opts     Optional table ({ skip_pixel_data = true })
+-- @return elements ({ "GGGG,EEEE" -> cleaned_string }),
+--         meta ({ "GGGG,EEEE" -> {raw_len, vr, signature, sig_kind} })
+function parse_dataset_implicit(ds_bytes, opts)
+  return walk_dataset(ds_bytes, true, "<", opts)
+end
+
+--- Parse Explicit VR dataset bytes into a tag -> string table.
+-- Supports both Little Endian (default) and Big Endian (endian=">").
+-- @param ds_bytes Raw dataset bytes
+-- @param endian   Optional byte order: "<" (default, LE) or ">" (BE)
+-- @param opts     Optional table ({ skip_pixel_data = true })
+-- @return elements ({ "GGGG,EEEE" -> cleaned_string }),
+--         meta ({ "GGGG,EEEE" -> {raw_len, vr, signature, sig_kind} })
+function parse_dataset_explicit(ds_bytes, endian, opts)
+  return walk_dataset(ds_bytes, false, (endian == ">") and ">" or "<", opts)
 end
 
 --- Parse a user-supplied tag list into {group, elem, vr, value} entries.
 -- Accepts semicolon- or pipe-separated specs of the form:
 --   "GGGGEEEE" | "GGGG.EEEE" | "GGGG-EEEE" | "GGGG,EEEE"
--- optionally followed by ":VR", "=VAL", or ":VR=VAL". Using "GGGGEEEE" or
--- "GGGG.EEEE" avoids nested quoting inside Nmap's comma-separated
--- --script-args. Private Creator tags (gggg,0010-00FF) default to VR="LO";
--- other private tags default to VR="UN" when no VR is specified.
+-- optionally followed by ":VR", "=VAL", or ":VR=VAL".
 -- @param spec  Tag specification string
 -- @return List of {group=int, elem=int, vr=string, value=string}
 function parse_tag_spec(spec)
@@ -1186,7 +1106,7 @@ function parse_tag_spec(spec)
     local s = token:match("^%s*(.-)%s*$")
     if s ~= "" then
       local g_hex, e_hex, rest =
-        s:match("^([%x][%x][%x][%x])[.,%-]?([%x][%x][%x][%x])(.*)$")
+          s:match("^([%x][%x][%x][%x])[.,%-]?([%x][%x][%x][%x])(.*)$")
       if g_hex and e_hex then
         local grp  = tonumber(g_hex, 16)
         local elem = tonumber(e_hex, 16)
@@ -1215,36 +1135,35 @@ function parse_tag_spec(spec)
   return out
 end
 
+local function resolve_private_creator(ds_elems, grp, elem)
+  if not is_private_tag(grp) or elem < 0x1000 then return nil end
+  local ckey = string.format("%04X,00%02X", grp, math.floor(elem / 0x100))
+  local val = ds_elems[ckey]
+  return (val and val ~= "") and val or nil
+end
+
 --- Extract Private Tags (odd groups, PS3.5 section 7.8) from a parsed dataset.
 -- Resolves each private element (gggg,xxee) against its Private Creator
--- (gggg,00xx) and preserves raw byte length and payload signature matches
--- captured during dataset parsing before hex truncation.
--- @param ds_elems     Table { "GGGG,EEEE" -> value_string } from parse_dataset
--- @param private_meta Optional metadata table returned by parse_dataset
+-- (gggg,00xx) and preserves raw byte length and magic payload signatures.
+-- @param ds_elems Table { "GGGG,EEEE" -> value_string } from parse_dataset
+-- @param meta_map Optional metadata table returned by parse_dataset
 -- @return Sorted list of { tag, creator, is_creator, value, raw_len, vr,
 --         signature, sig_kind }
-function extract_private_tags(ds_elems, private_meta)
+function extract_private_tags(ds_elems, meta_map)
   local list = {}
   if type(ds_elems) ~= "table" then return list end
-  local meta_map = private_meta or PRIVATE_META_CACHE[ds_elems]
+  local mmap = meta_map or PAYLOAD_META_CACHE[ds_elems]
   for key, val in pairs(ds_elems) do
     local g_hex, e_hex = key:match("^([%x][%x][%x][%x]),([%x][%x][%x][%x])$")
     if g_hex and e_hex then
-      local grp  = tonumber(g_hex, 16)
-      local elem = tonumber(e_hex, 16)
+      local grp, elem = tonumber(g_hex, 16), tonumber(e_hex, 16)
       if is_private_tag(grp) and val ~= "" then
         local is_creator = (elem >= 0x0010 and elem <= 0x00FF)
-        local creator = nil
-        if not is_creator and elem >= 0x1000 then
-          local block = math.floor(elem / 0x100)
-          local ckey = string.format("%04X,00%02X", grp, block)
-          creator = ds_elems[ckey]
-          if creator == "" then creator = nil end
-        end
-        local m = meta_map and meta_map[key]
+        local m = mmap and mmap[key]
         list[#list + 1] = {
           tag        = key,
-          creator    = creator,
+          creator    = not is_creator
+              and resolve_private_creator(ds_elems, grp, elem) or nil,
           is_creator = is_creator,
           value      = val,
           raw_len    = m and m.raw_len or nil,
@@ -1259,245 +1178,68 @@ function extract_private_tags(ds_elems, private_meta)
   return list
 end
 
---- Inspect raw DICOM dataset or Part 10 bytes for suspicious polyglot
--- preambles and private-tag payloads without copying large pixel buffers.
--- @param data            Raw dataset bytes (or Part 10 file bytes)
--- @param transfer_syntax Transfer syntax UID (optional when Part 10 meta set)
--- @return List of { tag, creator, vr, raw_len, signature, sig_kind, preview }
-function inspect_dataset_payloads(data, transfer_syntax)
+--- Extract suspicious payload findings (private tags and EncapsulatedDocument)
+-- captured during parse_dataset().
+-- @param ds_elems Table returned by parse_dataset
+-- @param meta_map Optional metadata table returned by parse_dataset
+-- @return Sorted list of { tag, creator, vr, raw_len, signature, sig_kind,
+--         preview }
+function extract_payload_findings(ds_elems, meta_map)
   local findings = {}
-  if type(data) ~= "string" or #data == 0 then return findings end
-
-  local ds_bytes = data
-  local ts = transfer_syntax
-
-  -- If a Part 10 preamble is present, inspect it and advance past File Meta.
-  if #data >= 132 and data:sub(129, 132) == "DICM" then
-    local psig, pkind = inspect_part10_preamble(data)
-    if psig then
-      findings[#findings + 1] = {
-        tag       = "PREAMBLE",
-        vr        = "OB",
-        raw_len   = 128,
-        signature = psig,
-        sig_kind  = pkind,
-        preview   = hex_preview(data:sub(1, 128), 32),
-      }
-    end
-    local pos = 133
-    while pos <= #data - 8 do
-      local grp = string.unpack("<I2", data, pos)
-      if grp ~= 0x0002 then break end
-      local elem = string.unpack("<I2", data, pos + 2)
-      local vr   = data:sub(pos + 4, pos + 5)
-      if not KNOWN_VRS[vr] then break end
-      local vlen, next_pos
-      if LONG_VRS[vr] then
-        if pos + 11 > #data then break end
-        vlen = string.unpack("<I4", data, pos + 8)
-        next_pos = pos + 12 + vlen
-      else
-        vlen = string.unpack("<I2", data, pos + 6)
-        next_pos = pos + 8 + vlen
-      end
-      if next_pos <= pos or next_pos > #data + 1 then break end
-      if elem == 0x0010 and not ts then
-        ts = data:sub(next_pos - vlen, next_pos - 1)
-            :gsub("%z", ""):gsub("%s+$", "")
-      end
-      pos = next_pos
-    end
-    ds_bytes = data:sub(pos)
-  end
-
-  if #ds_bytes < 6 then return findings end
-
-  local implicit = (ts == TRANSFER_SYNTAX.IMPLICIT_LE)
-  local e = (ts == TRANSFER_SYNTAX.EXPLICIT_BE) and ">" or "<"
-  if not implicit and not KNOWN_VRS[ds_bytes:sub(5, 6)] then
-    implicit = true
-    e = "<"
-  end
-
-  local i2_fmt = e .. "I2"
-  local i4_fmt = e .. "I4"
-  local creators = {}
-  local pending = {}
-  local pos = 1
-
-  while pos + 7 <= #ds_bytes do
-    local group = string.unpack(i2_fmt, ds_bytes, pos)
-    local elem  = string.unpack(i2_fmt, ds_bytes, pos + 2)
-    local vr, vlen, data_start
-
-    if group == 0xFFFE then
-      local l = string.unpack(i4_fmt, ds_bytes, pos + 4)
-      if elem == 0xE000 and l ~= 0xFFFFFFFF then
-        pos = pos + 8 + l
-      else
-        pos = pos + 8
-      end
-      goto next_elem
-    end
-
-    if implicit then
-      vlen = string.unpack("<I4", ds_bytes, pos + 4)
-      data_start = pos + 8
-    else
-      vr = ds_bytes:sub(pos + 4, pos + 5)
-      if not KNOWN_VRS[vr] then break end
-      if LONG_VRS[vr] then
-        if pos + 11 > #ds_bytes then break end
-        vlen = string.unpack(i4_fmt, ds_bytes, pos + 8)
-        data_start = pos + 12
-      else
-        vlen = string.unpack(i2_fmt, ds_bytes, pos + 6)
-        data_start = pos + 8
-      end
-    end
-
-    if vlen == 0xFFFFFFFF then
-      pos = data_start
-      local depth = 1
-      local seq_implicit = implicit or (vr == "UN")
-      while pos + 7 <= #ds_bytes and depth > 0 do
-        local s2 = seq_implicit and "<I2" or i2_fmt
-        local s4 = seq_implicit and "<I4" or i4_fmt
-        local g2 = string.unpack(s2, ds_bytes, pos)
-        local e2 = string.unpack(s2, ds_bytes, pos + 2)
-        if g2 == 0xFFFE then
-          local l2 = string.unpack(s4, ds_bytes, pos + 4)
-          if e2 == 0xE0DD or e2 == 0xE00D then
-            depth = depth - 1
-            pos = pos + 8
-          elseif e2 == 0xE000 then
-            if l2 == 0xFFFFFFFF then
-              depth = depth + 1
-              pos = pos + 8
-            else
-              if pos + 7 + l2 > #ds_bytes + 1 then
-                pos = #ds_bytes + 1
-                break
-              end
-              pos = pos + 8 + l2
-            end
-          else
-            pos = pos + 8
-          end
-        elseif seq_implicit then
-          local l2 = string.unpack("<I4", ds_bytes, pos + 4)
-          if l2 == 0xFFFFFFFF then
-            depth = depth + 1
-            pos = pos + 8
-          else
-            if pos + 7 + l2 > #ds_bytes + 1 then
-              pos = #ds_bytes + 1
-              break
-            end
-            pos = pos + 8 + l2
-          end
-        else
-          local vr2 = ds_bytes:sub(pos + 4, pos + 5)
-          local l2, dstart
-          if not KNOWN_VRS[vr2] then
-            l2 = string.unpack(i4_fmt, ds_bytes, pos + 4)
-            dstart = pos + 8
-          elseif LONG_VRS[vr2] then
-            if pos + 11 > #ds_bytes then pos = #ds_bytes + 1; break end
-            l2 = string.unpack(i4_fmt, ds_bytes, pos + 8)
-            dstart = pos + 12
-          else
-            l2 = string.unpack(i2_fmt, ds_bytes, pos + 6)
-            dstart = pos + 8
-          end
-          if l2 == 0xFFFFFFFF then
-            depth = depth + 1
-            pos = dstart
-          else
-            if dstart + l2 - 1 > #ds_bytes then pos = #ds_bytes + 1; break end
-            pos = dstart + l2
-          end
+  if type(ds_elems) ~= "table" then return findings end
+  local mmap = meta_map or PAYLOAD_META_CACHE[ds_elems]
+  if not mmap then return findings end
+  for key, m in pairs(mmap) do
+    if m.signature then
+      local creator = m.label
+      if not creator then
+        local g_hex, e_hex =
+            key:match("^([%x][%x][%x][%x]),([%x][%x][%x][%x])$")
+        if g_hex and e_hex then
+          creator = resolve_private_creator(
+              ds_elems, tonumber(g_hex, 16), tonumber(e_hex, 16))
         end
       end
-      goto next_elem
+      findings[#findings + 1] = {
+        tag       = key,
+        creator   = creator,
+        vr        = m.vr,
+        raw_len   = m.raw_len,
+        signature = m.signature,
+        sig_kind  = m.sig_kind,
+        preview   = ds_elems[key],
+      }
     end
-
-    if data_start + vlen - 1 > #ds_bytes then break end
-    if is_private_tag(group) and vlen > 0 then
-      local raw = ds_bytes:sub(data_start, data_start + vlen - 1)
-      local key = string.format("%04X,%04X", group, elem)
-      if elem >= 0x0010 and elem <= 0x00FF then
-        creators[key] = raw:gsub("%z", ""):gsub("%s+$", "")
-      end
-      local sig, skind = detect_payload_signature(raw, vr)
-      if sig then
-        pending[#pending + 1] = {
-          group     = group,
-          elem      = elem,
-          tag       = key,
-          vr        = vr,
-          raw_len   = #raw,
-          signature = sig,
-          sig_kind  = skind,
-          preview   = format_elem_value(raw, vr, group, e),
-        }
-      end
-    end
-    -- Skip non-private elements (including PixelData 7FE0,0010) in O(1).
-    pos = data_start + vlen
-    ::next_elem::
   end
-
-  table.sort(pending, function(a, b) return a.tag < b.tag end)
-  for _, item in ipairs(pending) do
-    local creator = nil
-    if item.elem >= 0x1000 then
-      local ckey = string.format("%04X,00%02X", item.group,
-          math.floor(item.elem / 0x100))
-      if creators[ckey] and creators[ckey] ~= "" then
-        creator = creators[ckey]
-      end
-    end
-    findings[#findings + 1] = {
-      tag       = item.tag,
-      creator   = creator,
-      vr        = item.vr,
-      raw_len   = item.raw_len,
-      signature = item.signature,
-      sig_kind  = item.sig_kind,
-      preview   = item.preview,
-    }
-  end
+  table.sort(findings, function(a, b) return a.tag < b.tag end)
   return findings
 end
 
 --- Parse a dataset using the appropriate decoder for the transfer syntax.
--- Handles Implicit VR LE, Explicit VR LE, and Explicit VR BE. Includes a
--- heuristic fallback: if Explicit VR is expected but the first element's VR
--- bytes are not a valid DICOM VR (PS3.5 Table 6.2-1), falls back to Implicit.
+-- Handles Implicit VR LE, Explicit VR LE, and Explicit VR BE, with heuristic
+-- fallback to Implicit VR LE when Explicit VR bytes are not a valid VR.
 -- @param ds_bytes        Raw dataset bytes
 -- @param transfer_syntax Transfer syntax UID
--- @return elements ({ "GGGG,EEEE" -> cleaned_string }),
---         private_meta ({ "GGGG,EEEE" -> {raw_len, vr, signature, sig_kind} })
-function parse_dataset(ds_bytes, transfer_syntax)
+-- @param opts            Optional table ({ skip_pixel_data = true })
+-- @return elements ({ "GGGG,EEEE" -> cleaned_string }), meta
+function parse_dataset(ds_bytes, transfer_syntax, opts)
   if not ds_bytes or #ds_bytes == 0 then return {}, {} end
   if transfer_syntax == TRANSFER_SYNTAX.IMPLICIT_LE then
-    return parse_dataset_implicit(ds_bytes)
+    return parse_dataset_implicit(ds_bytes, opts)
   end
   local endian = (transfer_syntax == TRANSFER_SYNTAX.EXPLICIT_BE) and ">" or "<"
-  -- Heuristic: check if bytes 5-6 are a valid 2-char DICOM VR
   if #ds_bytes >= 6 then
     local vr = ds_bytes:sub(5, 6)
     if KNOWN_VRS[vr] then
-      return parse_dataset_explicit(ds_bytes, endian)
+      return parse_dataset_explicit(ds_bytes, endian, opts)
     else
       local b5, b6 = string.byte(ds_bytes, 5, 6)
       stdnse.debug1("DICOM: Expected Explicit VR but VR bytes 0x%02X%02X" ..
                     " invalid; falling back to Implicit", b5, b6)
-      return parse_dataset_implicit(ds_bytes)
+      return parse_dataset_implicit(ds_bytes, opts)
     end
   end
-  return parse_dataset_explicit(ds_bytes, endian)
+  return parse_dataset_explicit(ds_bytes, endian, opts)
 end
 
 -----------------------------------------------------------------------
@@ -1505,17 +1247,26 @@ end
 -----------------------------------------------------------------------
 -- Command sets are ALWAYS encoded in Implicit VR LE (PS3.7 section 6.3.1).
 
+local function build_cmd(fields)
+  local parts = {}
+  for i = 1, #fields do
+    local f = fields[i]
+    parts[i] = implicit_elem(0x0000, f[1], f[2], f[3])
+  end
+  local body = table.concat(parts)
+  return implicit_elem(0x0000, 0x0000, "UL", #body) .. body
+end
+
 --- Build a C-ECHO-RQ command set.
--- @param msg_id  Message ID
+-- @param msg_id Message ID (default: 1)
 -- @return Command set bytes (Implicit VR LE)
 function build_cecho_rq(msg_id)
-  msg_id = msg_id or 1
-  local cmd = ""
-  cmd = cmd .. implicit_elem(0x0000, 0x0002, "UI", SOP_CLASS.VERIFICATION)
-  cmd = cmd .. implicit_elem(0x0000, 0x0100, "US", COMMAND_FIELD.C_ECHO_RQ)
-  cmd = cmd .. implicit_elem(0x0000, 0x0110, "US", msg_id)
-  cmd = cmd .. implicit_elem(0x0000, 0x0800, "US", DATASET_NOT_PRESENT)
-  return implicit_elem(0x0000, 0x0000, "UL", #cmd) .. cmd
+  return build_cmd({
+    { 0x0002, "UI", SOP_CLASS.VERIFICATION },
+    { 0x0100, "US", COMMAND_FIELD.C_ECHO_RQ },
+    { 0x0110, "US", msg_id or 1 },
+    { 0x0800, "US", DATASET_NOT_PRESENT },
+  })
 end
 
 --- Build a C-STORE-RQ command set.
@@ -1525,114 +1276,99 @@ end
 -- @param priority         Priority (default: LOW = 0x0002)
 -- @return Command set bytes (Implicit VR LE)
 function build_cstore_rq(msg_id, sop_class_uid, sop_instance_uid, priority)
-  priority = priority or 0x0002
-  local cmd = ""
-  cmd = cmd .. implicit_elem(0x0000, 0x0002, "UI", sop_class_uid)
-  cmd = cmd .. implicit_elem(0x0000, 0x0100, "US", COMMAND_FIELD.C_STORE_RQ)
-  cmd = cmd .. implicit_elem(0x0000, 0x0110, "US", msg_id)
-  cmd = cmd .. implicit_elem(0x0000, 0x0700, "US", priority)
-  cmd = cmd .. implicit_elem(0x0000, 0x0800, "US", DATASET_PRESENT)
-  cmd = cmd .. implicit_elem(0x0000, 0x1000, "UI", sop_instance_uid)
-  return implicit_elem(0x0000, 0x0000, "UL", #cmd) .. cmd
+  return build_cmd({
+    { 0x0002, "UI", sop_class_uid },
+    { 0x0100, "US", COMMAND_FIELD.C_STORE_RQ },
+    { 0x0110, "US", msg_id },
+    { 0x0700, "US", priority or 0x0002 },
+    { 0x0800, "US", DATASET_PRESENT },
+    { 0x1000, "UI", sop_instance_uid },
+  })
 end
 
 --- Build a C-FIND-RQ command set.
--- @param msg_id         Message ID
--- @param sop_class_uid  Abstract Syntax UID for the Q/R information model
--- @param priority       Priority (default: LOW = 0x0002)
+-- @param msg_id        Message ID
+-- @param sop_class_uid Abstract Syntax UID for the Q/R information model
+-- @param priority      Priority (default: LOW = 0x0002)
 -- @return Command set bytes (Implicit VR LE)
 function build_cfind_rq(msg_id, sop_class_uid, priority)
-  priority = priority or 0x0002
-  local cmd = ""
-  cmd = cmd .. implicit_elem(0x0000, 0x0002, "UI", sop_class_uid)
-  cmd = cmd .. implicit_elem(0x0000, 0x0100, "US", COMMAND_FIELD.C_FIND_RQ)
-  cmd = cmd .. implicit_elem(0x0000, 0x0110, "US", msg_id)
-  cmd = cmd .. implicit_elem(0x0000, 0x0700, "US", priority)
-  cmd = cmd .. implicit_elem(0x0000, 0x0800, "US", DATASET_PRESENT)
-  return implicit_elem(0x0000, 0x0000, "UL", #cmd) .. cmd
+  return build_cmd({
+    { 0x0002, "UI", sop_class_uid },
+    { 0x0100, "US", COMMAND_FIELD.C_FIND_RQ },
+    { 0x0110, "US", msg_id },
+    { 0x0700, "US", priority or 0x0002 },
+    { 0x0800, "US", DATASET_PRESENT },
+  })
 end
 
 --- Build a C-GET-RQ command set.
--- @param msg_id         Message ID
--- @param sop_class_uid  Abstract Syntax UID for the Q/R information model
--- @param priority       Priority (default: LOW = 0x0002)
+-- @param msg_id        Message ID
+-- @param sop_class_uid Abstract Syntax UID for the Q/R information model
+-- @param priority      Priority (default: LOW = 0x0002)
 -- @return Command set bytes (Implicit VR LE)
 function build_cget_rq(msg_id, sop_class_uid, priority)
-  priority = priority or 0x0002
-  local cmd = ""
-  cmd = cmd .. implicit_elem(0x0000, 0x0002, "UI", sop_class_uid)
-  cmd = cmd .. implicit_elem(0x0000, 0x0100, "US", COMMAND_FIELD.C_GET_RQ)
-  cmd = cmd .. implicit_elem(0x0000, 0x0110, "US", msg_id)
-  cmd = cmd .. implicit_elem(0x0000, 0x0700, "US", priority)
-  cmd = cmd .. implicit_elem(0x0000, 0x0800, "US", DATASET_PRESENT)
-  return implicit_elem(0x0000, 0x0000, "UL", #cmd) .. cmd
+  return build_cmd({
+    { 0x0002, "UI", sop_class_uid },
+    { 0x0100, "US", COMMAND_FIELD.C_GET_RQ },
+    { 0x0110, "US", msg_id },
+    { 0x0700, "US", priority or 0x0002 },
+    { 0x0800, "US", DATASET_PRESENT },
+  })
 end
 
 --- Build a C-MOVE-RQ command set.
--- @param msg_id          Message ID
--- @param sop_class_uid   Abstract Syntax UID for the Q/R information model
--- @param move_dest       Move Destination AE Title (max 16 chars,
--- space-padded)
--- @param priority        Priority (default: LOW = 0x0002)
+-- @param msg_id        Message ID
+-- @param sop_class_uid Abstract Syntax UID for the Q/R information model
+-- @param move_dest     Move Destination AE Title (max 16 chars)
+-- @param priority      Priority (default: LOW = 0x0002)
 -- @return Command set bytes (Implicit VR LE)
 function build_cmove_rq(msg_id, sop_class_uid, move_dest, priority)
-  priority = priority or 0x0002
-  -- MoveDestination (0000,0600) is AE type: max 16 chars, space-padded, even
-  -- length
-  local dest = move_dest or "MOVESCP"
-  if #dest > 16 then dest = dest:sub(1, 16) end
-  -- Pad to even length with spaces (AE VR convention)
-  if #dest % 2 ~= 0 then dest = dest .. " " end
-  local cmd = ""
-  cmd = cmd .. implicit_elem(0x0000, 0x0002, "UI", sop_class_uid)
-  cmd = cmd .. implicit_elem(0x0000, 0x0100, "US", COMMAND_FIELD.C_MOVE_RQ)
-  cmd = cmd .. implicit_elem(0x0000, 0x0110, "US", msg_id)
-  cmd = cmd .. implicit_elem(0x0000, 0x0600, "AE", dest)
-  cmd = cmd .. implicit_elem(0x0000, 0x0700, "US", priority)
-  cmd = cmd .. implicit_elem(0x0000, 0x0800, "US", DATASET_PRESENT)
-  return implicit_elem(0x0000, 0x0000, "UL", #cmd) .. cmd
+  local dest = (move_dest or "MOVESCP"):sub(1, 16)
+  return build_cmd({
+    { 0x0002, "UI", sop_class_uid },
+    { 0x0100, "US", COMMAND_FIELD.C_MOVE_RQ },
+    { 0x0110, "US", msg_id },
+    { 0x0600, "AE", dest },
+    { 0x0700, "US", priority or 0x0002 },
+    { 0x0800, "US", DATASET_PRESENT },
+  })
 end
 
 --- Build a C-STORE-RSP command set.
--- @param msg_id_rsp     Message ID Being Responded To
--- @param sop_class_uid  Affected SOP Class UID
--- @param sop_inst_uid   Affected SOP Instance UID
--- @param status_code    Status code (default: SUCCESS = 0x0000)
+-- @param msg_id_rsp    Message ID Being Responded To
+-- @param sop_class_uid Affected SOP Class UID
+-- @param sop_inst_uid  Affected SOP Instance UID
+-- @param status_code   Status code (default: SUCCESS = 0x0000)
 -- @return Command set bytes (Implicit VR LE)
 function build_cstore_rsp(msg_id_rsp, sop_class_uid, sop_inst_uid, status_code)
-  status_code = status_code or STATUS.SUCCESS
-  local cmd = ""
-  cmd = cmd .. implicit_elem(0x0000, 0x0002, "UI", sop_class_uid)
-  cmd = cmd .. implicit_elem(0x0000, 0x0100, "US", COMMAND_FIELD.C_STORE_RSP)
-  cmd = cmd .. implicit_elem(0x0000, 0x0120, "US", msg_id_rsp)
-  cmd = cmd .. implicit_elem(0x0000, 0x0800, "US", DATASET_NOT_PRESENT)
-  cmd = cmd .. implicit_elem(0x0000, 0x0900, "US", status_code)
-  cmd = cmd .. implicit_elem(0x0000, 0x1000, "UI", sop_inst_uid)
-  return implicit_elem(0x0000, 0x0000, "UL", #cmd) .. cmd
+  return build_cmd({
+    { 0x0002, "UI", sop_class_uid },
+    { 0x0100, "US", COMMAND_FIELD.C_STORE_RSP },
+    { 0x0120, "US", msg_id_rsp },
+    { 0x0800, "US", DATASET_NOT_PRESENT },
+    { 0x0900, "US", status_code or STATUS.SUCCESS },
+    { 0x1000, "UI", sop_inst_uid },
+  })
 end
 
---- Build a C-CANCEL-RQ command set (PS3.7 Table 9.3-5) to terminate an
--- in-flight C-FIND, C-GET, or C-MOVE cleanly before releasing the association.
--- @param msg_id_rsp  Message ID Being Responded To (default: 1)
+--- Build a C-CANCEL-RQ command set (PS3.7 Table 9.3-5).
+-- @param msg_id_rsp Message ID Being Responded To (default: 1)
 -- @return Command set bytes (Implicit VR LE)
 function build_ccancel_rq(msg_id_rsp)
-  msg_id_rsp = msg_id_rsp or 1
-  local cmd = ""
-  cmd = cmd .. implicit_elem(0x0000, 0x0100, "US", COMMAND_FIELD.C_CANCEL_RQ)
-  cmd = cmd .. implicit_elem(0x0000, 0x0120, "US", msg_id_rsp)
-  cmd = cmd .. implicit_elem(0x0000, 0x0800, "US", DATASET_NOT_PRESENT)
-  return implicit_elem(0x0000, 0x0000, "UL", #cmd) .. cmd
+  return build_cmd({
+    { 0x0100, "US", COMMAND_FIELD.C_CANCEL_RQ },
+    { 0x0120, "US", msg_id_rsp or 1 },
+    { 0x0800, "US", DATASET_NOT_PRESENT },
+  })
 end
 
 --- Build a C-FIND query dataset for a given Q/R level.
--- @param level      QR_LEVEL value ("STUDY", "SERIES", "IMAGE")
--- @param query_tags List of {group, elem, vr, value} tag tables
--- @param transfer_syntax  Transfer syntax for encoding (default: Explicit VR
--- LE)
+-- @param level           QR_LEVEL value ("STUDY", "SERIES", "IMAGE")
+-- @param query_tags      List of {group, elem, vr, value} tag tables
+-- @param transfer_syntax Transfer syntax UID (default: Explicit VR LE)
 -- @return Dataset bytes
 function build_cfind_dataset(level, query_tags, transfer_syntax)
-  -- Prepend QueryRetrieveLevel
-  local all_tags = {{group=0x0008, elem=0x0052, vr="CS", value=level}}
+  local all_tags = {{ group = 0x0008, elem = 0x0052, vr = "CS", value = level }}
   for _, t in ipairs(query_tags) do
     if not (t.group == 0x0008 and t.elem == 0x0052) then
       all_tags[#all_tags + 1] = t
@@ -1730,31 +1466,37 @@ function new_sock(timeout_s)
   return s
 end
 
---- Whether DICOM-over-TLS is requested via the global "dicom.tls" script-arg.
--- When the script-arg is unset and a port is given, Nmap's own service
--- detection decides instead: an SSL tunnel or a dicom-tls service name from
--- -sV means TLS.
+--- Whether DICOM-over-TLS should be used for a port.
+-- Honors dicom.tls when set; otherwise checks -sV SSL tunnel / service name
+-- and falls back to IANA port 2762 or the dicom-tls service name.
 -- @param port (optional) Port table
--- @return true if dicom.tls is truthy on the command line, or if it is unset
---         and the port was detected as TLS
+-- @return boolean
 function tls_enabled(port)
   local arg = stdnse.get_script_args("dicom.tls")
   if arg ~= nil then
     return parse_bool_arg(arg, false)
   end
-  if type(port) ~= "table" or not port.version then
+  if type(port) ~= "table" then
     return false
   end
   local v = port.version
-  return v.service_tunnel == "ssl"
-      or (type(v.name) == "string" and v.name:match("tls") ~= nil)
+  if v then
+    if v.service_tunnel == "ssl"
+        or (type(v.name) == "string" and v.name:match("tls") ~= nil) then
+      return true
+    end
+    if type(v.name) == "string" and v.name ~= "" and v.name ~= "unknown" then
+      return false
+    end
+  end
+  return tonumber(port.number) == 2762 or port.service == "dicom-tls"
 end
 
 --- Connect a socket over TCP or TLS.
 -- @param sock Nmap socket
 -- @param host Host object
 -- @param port Port object (or number)
--- @param tls  true = TLS, false = plain TCP, nil = honor dicom.tls / -sV
+-- @param tls  true = TLS, false = plain TCP, nil = honor dicom.tls / port
 -- @return ok (bool), err (string or nil)
 function tcp_connect(sock, host, port, tls)
   if tls == nil then tls = tls_enabled(port) end
@@ -1816,23 +1558,19 @@ local function try_extract_pdu(buf)
 end
 
 --- Receive bytes until one complete PDU is assembled.
--- Accepts an optional carry buffer containing leftover bytes from a
--- previous call (when multiple PDUs arrive in a single TCP segment).
--- Returns the extracted PDU and any remaining bytes so the caller
--- can feed them back into the next call.
---
+-- Accepts an optional carry buffer containing leftover bytes from a previous
+-- call and returns the extracted PDU plus any remaining bytes.
 -- @param sock      Nmap socket
 -- @param timeout_s Optional timeout in seconds (bounds overall PDU assembly)
 -- @param carry     (optional) leftover bytes from a previous recv_pdu call
--- @return ok (bool), data_or_err (string), remaining (string - leftover bytes,
--- empty on error)
+-- @return ok (bool), data_or_err (string), remaining (string)
 function recv_pdu(sock, timeout_s, carry)
-  local buf = carry or ""
-  local state, pdu_or_err, rem = try_extract_pdu(buf)
-  if state == "ok" then
-    return true, pdu_or_err, rem
-  elseif state == "err" then
-    return false, pdu_or_err, ""
+  local chunks = { carry or "" }
+  local total = #chunks[1]
+  if total > 0 then
+    local state, pdu_or_err, rem = try_extract_pdu(chunks[1])
+    if state == "ok" then return true, pdu_or_err, rem end
+    if state == "err" then return false, pdu_or_err, "" end
   end
 
   local deadline_ms = nil
@@ -1840,27 +1578,35 @@ function recv_pdu(sock, timeout_s, carry)
     deadline_ms = nmap.clock_ms() + math.max(timeout_s * 1000 * 3, 15000)
   end
 
-  local ok, chunk
+  local need = nil
   for _ = 1, 4096 do
     if deadline_ms and nmap.clock_ms() > deadline_ms then
       return false, "TIMEOUT", ""
     end
-    ok, chunk = sock:receive()
+    local ok, chunk = sock:receive()
     if not ok then
       if chunk and chunk:find("TIMEOUT") then
         return false, "TIMEOUT", ""
       end
       return false, "CONNECTION_RESET", ""
     end
-    buf = buf .. chunk
-    state, pdu_or_err, rem = try_extract_pdu(buf)
-    if state == "ok" then
-      return true, pdu_or_err, rem
-    elseif state == "err" then
-      return false, pdu_or_err, ""
+    chunks[#chunks + 1] = chunk
+    total = total + #chunk
+    if not need or total >= need then
+      local buf = table.concat(chunks)
+      local state, pdu_or_err, rem = try_extract_pdu(buf)
+      if state == "ok" then
+        return true, pdu_or_err, rem
+      elseif state == "err" then
+        return false, pdu_or_err, ""
+      end
+      chunks = { buf }
+      if #buf >= 6 then
+        need = 6 + string.unpack(">I4", buf, 3)
+      end
     end
   end
-  if #buf > 0 then return false, "TRUNCATED_PDU", "" end
+  if total > 0 then return false, "TRUNCATED_PDU", "" end
   return false, "NO_DATA", ""
 end
 
@@ -1869,13 +1615,8 @@ end
 -----------------------------------------------------------------------
 
 --- Send a DIMSE message (command set + optional dataset) as P-DATA-TF PDU(s).
---
 -- Sends the command set in its own P-DATA-TF PDU followed by the dataset
 -- fragmented across P-DATA-TF PDUs sized to max_pdu (PS3.8 section 9.3.5).
---
--- Command sets are always Implicit VR LE. The dataset must already be
--- encoded in the negotiated transfer syntax before calling this function.
---
 -- @param sock      Nmap socket
 -- @param pctx_id   Accepted presentation context ID
 -- @param cmd_bytes Command set bytes (Implicit VR LE)
@@ -1887,36 +1628,27 @@ function send_dimse(sock, pctx_id, cmd_bytes, ds_bytes, max_pdu)
   local max_frag = max_pdu - 12
   if max_frag < 1 then max_frag = 512 end
 
-  -- Build command PDV: MCH 0x03 = command + last fragment
-  -- PS3.8 section 9.3.5.1: Bit 0 = 1 -> command, Bit 1 = 1 -> last fragment
+  -- Command PDV: MCH 0x03 = command + last fragment (PS3.8 section 9.3.5.1).
+  -- Sent in its own P-DATA-TF PDU for compatibility with Orthanc/DCMTK.
   local cmd_pdv = string.pack(">I4 B B", 2 + #cmd_bytes, pctx_id, 0x03)
       .. cmd_bytes
-
-  -- Always send command in its own P-DATA-TF PDU.
-  -- Some DICOM implementations (including certain Orthanc/DCMTK builds)
-  -- do not correctly handle multi-PDV P-DATA-TF PDUs where both the
-  -- command and dataset PDV items are combined into one PDU. Sending
-  -- them in separate PDUs is the most compatible approach and is
-  -- explicitly allowed by PS3.8 section 9.3.5.
   local pdu1 = string.pack(">B B I4", PDU_CODES.DATA, 0x00, #cmd_pdv)
       .. cmd_pdv
   local ok, err = tcp_send(sock, pdu1)
   if not ok then return false, err end
 
   if not ds_bytes or #ds_bytes == 0 then
-    return true  -- Command-only (e.g., C-ECHO-RQ)
+    return true
   end
 
-  -- Fragment dataset across P-DATA-TF PDU(s)
   local offset = 1
   while offset <= #ds_bytes do
     local chunk_end = math.min(offset + max_frag - 1, #ds_bytes)
     local chunk   = ds_bytes:sub(offset, chunk_end)
-    local is_last = (chunk_end >= #ds_bytes)
-    local mch = is_last and 0x02
-        or 0x00 -- PS3.8: bit 0=0 -> dataset, bit 1=1 -> last
+    local mch     = (chunk_end >= #ds_bytes) and 0x02 or 0x00
     local ds_pdv  = string.pack(">I4 B B", 2 + #chunk, pctx_id, mch) .. chunk
-    local pdu = string.pack(">B B I4", PDU_CODES.DATA, 0x00, #ds_pdv) .. ds_pdv
+    local pdu     = string.pack(">B B I4", PDU_CODES.DATA, 0x00, #ds_pdv)
+        .. ds_pdv
     ok, err = tcp_send(sock, pdu)
     if not ok then return false, err end
     offset = chunk_end + 1
@@ -1925,26 +1657,16 @@ function send_dimse(sock, pctx_id, cmd_bytes, ds_bytes, max_pdu)
 end
 
 --- Receive a single DIMSE response (command + optional dataset).
---
--- The server may send the command and dataset in a single P-DATA-TF PDU
--- (with two PDV items) or in separate P-DATA-TF PDUs, and either part may
--- be fragmented across multiple PDUs. This function reassembles both
--- fragments and checks CommandDataSetType (0000,0800) to read any dataset.
---
--- Accepts and returns a carry buffer so the caller can chain calls
--- without losing bytes when multiple PDUs arrive in one TCP segment.
---
+-- Reassembles fragmented command and dataset PDUs in O(N) time and returns
+-- any carry bytes for chained reads.
 -- @param sock      Nmap socket
 -- @param timeout_s Timeout in seconds
 -- @param carry     (optional) leftover bytes from previous recv_pdu
 -- @return pdu_type (int or nil), cmd_elems (table), ds_bytes (string),
---         raw_pdu (string), remaining (string - leftover bytes for next call),
---         pctx_id (int or nil - presentation context the message arrived on;
---         needed to reply on the correct context during C-GET sub-operations)
+--         raw_pdu (string), remaining (string), pctx_id (int or nil)
 function recv_dimse(sock, timeout_s, carry)
   local remaining = carry or ""
 
-  -- Read first PDU (should contain at least the start of the command set)
   local ok, data
   ok, data, remaining = recv_pdu(sock, timeout_s, remaining)
   if not ok then return nil, nil, "", data, remaining, nil end
@@ -1954,12 +1676,14 @@ function recv_dimse(sock, timeout_s, carry)
     return pdu_type, nil, "", data, remaining, nil
   end
 
-  local cmd_bytes, ds_bytes, cmd_complete, ds_complete,
+  local first_cmd, first_ds, cmd_complete, ds_complete,
       pctx_id = parse_pdata(data)
+  local cmd_chunks = (#first_cmd > 0) and { first_cmd } or {}
+  local ds_chunks  = (#first_ds > 0) and { first_ds } or {}
 
-  -- Reassemble fragmented command sets if the peer split command across PDUs.
+  -- Reassemble fragmented command sets if split across PDUs.
   local cmd_reads = 0
-  while #cmd_bytes > 0 and not cmd_complete and cmd_reads < 64 do
+  while #cmd_chunks > 0 and not cmd_complete and cmd_reads < 64 do
     cmd_reads = cmd_reads + 1
     local okc, datac
     okc, datac, remaining = recv_pdu(sock, timeout_s, remaining)
@@ -1968,44 +1692,36 @@ function recv_dimse(sock, timeout_s, carry)
           tostring(datac))
       break
     end
-    local pdu_type_c = string.byte(datac, 1)
-    if pdu_type_c ~= PDU_CODES.DATA then
+    if string.byte(datac, 1) ~= PDU_CODES.DATA then
       remaining = datac .. remaining
       break
     end
     local extra_cmd, extra_ds, extra_cmd_complete, extra_ds_complete,
         extra_pcid = parse_pdata(datac)
     if #extra_cmd > 0 then
-      cmd_bytes = cmd_bytes .. extra_cmd
+      cmd_chunks[#cmd_chunks + 1] = extra_cmd
       cmd_complete = extra_cmd_complete
     end
     if #extra_ds > 0 then
-      ds_bytes = ds_bytes .. extra_ds
+      ds_chunks[#ds_chunks + 1] = extra_ds
       ds_complete = extra_ds_complete
     end
     if pctx_id == nil then pctx_id = extra_pcid end
   end
 
   local cmd_elems = {}
-  if #cmd_bytes > 0 then
-    cmd_elems = parse_command_set(cmd_bytes)
+  if #cmd_chunks > 0 then
+    cmd_elems = parse_command_set(table.concat(cmd_chunks))
   end
 
-  -- Check if command indicates a dataset is present
-  -- CommandDataSetType (0000,0800): 0x0101 = no dataset, anything else =
-  -- dataset present
   local has_dataset = false
   if cmd_elems["0000,0800"] then
     has_dataset = (cmd_elems["0000,0800"].value ~= DATASET_NOT_PRESENT)
   end
 
   if has_dataset then
-    -- Read additional PDUs until we have the complete dataset.
-    -- The dataset may span many P-DATA-TF PDUs (common for images).
-    -- We stop when the last dataset PDV has MCH bit 1 set (last fragment).
-    local max_reads = 16384  -- safety limit for very large datasets
     local reads = 0
-    while not ds_complete and reads < max_reads do
+    while not ds_complete and reads < 16384 do
       reads = reads + 1
       local ok2, data2
       ok2, data2, remaining = recv_pdu(sock, timeout_s, remaining)
@@ -2014,25 +1730,19 @@ function recv_dimse(sock, timeout_s, carry)
             tostring(data2))
         break
       end
-      local pdu_type2 = string.byte(data2, 1)
-      if pdu_type2 ~= PDU_CODES.DATA then
-        -- Non-DATA PDU arrived mid-dataset (e.g. A-ABORT).
-        -- Return what we have; caller gets the unexpected PDU next time via
-        -- carry.
-        -- Push data2 back into remaining so the next recv_pdu finds it.
+      if string.byte(data2, 1) ~= PDU_CODES.DATA then
         remaining = data2 .. remaining
         break
       end
-      local extra_cmd, extra_ds, _, extra_ds_complete = parse_pdata(data2)
-      if #extra_cmd > 0 then
-        cmd_bytes = cmd_bytes .. extra_cmd
+      local _, extra_ds, _, extra_ds_complete = parse_pdata(data2)
+      if #extra_ds > 0 then
+        ds_chunks[#ds_chunks + 1] = extra_ds
       end
-      ds_bytes = ds_bytes .. extra_ds
       ds_complete = extra_ds_complete
     end
   end
 
-  return pdu_type, cmd_elems, ds_bytes, data, remaining, pctx_id
+  return pdu_type, cmd_elems, table.concat(ds_chunks), data, remaining, pctx_id
 end
 
 -----------------------------------------------------------------------
@@ -2047,10 +1757,9 @@ end
 -- @return status (bool), dcm_or_err (table or string)
 function start_connection(host, port)
   local dcm = {}
-  local status, err
   dcm['socket'] = nmap.new_socket()
   local proto = tls_enabled(port) and "ssl" or "tcp"
-  status, err = dcm['socket']:connect(host, port, proto)
+  local status, err = dcm['socket']:connect(host, port, proto)
   if not status then
     return false, "DICOM: Failed to connect to host: " .. err
   end
@@ -2092,26 +1801,6 @@ function associate(host, port, calling_aet, called_aet)
   local status, dcm = start_connection(host, port)
   if not status then return false, dcm end
 
-  local application_context_name = "1.2.840.10008.3.1.1.1"
-  local application_context = string.pack(">B B s2", 0x10, 0x0,
-      application_context_name)
-
-  local abstract_syntax_name = "1.2.840.10008.1.1"
-  local transfer_syntax_name = "1.2.840.10008.1.2"
-  local presentation_context = string.pack(">B B I2 B B B B B B s2 B B s2",
-    0x20, 0x0, 0x2e,
-    0x1, 0x0, 0x0, 0x0,
-    0x30, 0x0, abstract_syntax_name,
-    0x40, 0x0, transfer_syntax_name)
-
-  local implementation_id = IMPL_CLASS_UID
-  local implementation_version = IMPL_VERSION
-  local userinfo_context = string.pack(">B B I2 B B I2 I4 B B s2 B B s2",
-    0x50, 0x0, 0x3a,
-    0x51, 0x0, 0x04, 0x4000,
-    0x52, 0x0, implementation_id,
-    0x55, 0x0, implementation_version)
-
   local called_ae_title = called_aet
       or stdnse.get_script_args("dicom.called_aet") or "ANY-SCP"
   local calling_ae_title = calling_aet
@@ -2121,32 +1810,18 @@ function associate(host, port, calling_aet, called_aet)
     return false,
         "Calling/Called Application Entity Title must be less than 16 bytes"
   end
-  called_ae_title  = ("%-16s"):format(called_ae_title)
-  calling_ae_title = ("%-16s"):format(calling_ae_title)
 
-  local assoc_request = string.pack(">I2 I2 c16 c16 c32",
-    0x1, 0x0, called_ae_title, calling_ae_title, "")
-    .. application_context
-    .. presentation_context
-    .. userinfo_context
-
-  local header
-  status, header = pdu_header_encode(PDU_CODES["ASSOCIATE_REQUEST"],
-      #assoc_request)
-  if not status then
-    pcall(dcm['socket'].close, dcm['socket'])
-    return false, header
-  end
-
-  assoc_request = header .. assoc_request
-
+  local assoc_request = build_assoc_rq(
+      called_ae_title, calling_ae_title,
+      { SOP_CLASS.VERIFICATION }, MAX_PDU_DEFAULT,
+      { TRANSFER_SYNTAX.IMPLICIT_LE })
   if #assoc_request < MIN_SIZE_ASSOC_REQ then
     pcall(dcm['socket'].close, dcm['socket'])
     return false, string.format(
-      "ASSOCIATE request PDU must be at least %d bytes and we tried to send" ..
-      " %d.",
-      MIN_SIZE_ASSOC_REQ, #assoc_request)
+        "ASSOCIATE request PDU must be at least %d bytes (got %d).",
+        MIN_SIZE_ASSOC_REQ, #assoc_request)
   end
+
   local err
   status, err = send(dcm, assoc_request)
   if not status then
@@ -2172,10 +1847,9 @@ function associate(host, port, calling_aet, called_aet)
     stdnse.debug1("ASSOCIATE REJECT message found!")
     pcall(dcm['socket'].close, dcm['socket'])
     return false, "ASSOCIATE REJECT received"
-  else
-    pcall(dcm['socket'].close, dcm['socket'])
-    return false, "Received unknown response"
   end
+  pcall(dcm['socket'].close, dcm['socket'])
+  return false, "Received unknown response"
 end
 
 --- Legacy helper to send a P-DATA-TF PDU on a DICOM session table.
@@ -2190,386 +1864,49 @@ function send_pdata(dicom, data)
   if not status then return false, err end
 end
 
--- --- New API --------------------------------------------------------
-
---- Perform A-ASSOCIATE-RQ and parse A-ASSOCIATE-AC.
--- @param host           Nmap host object
--- @param port           Nmap port object
--- @param called_ae      Called AE Title
--- @param calling_ae     Calling AE Title
--- @param sop_classes    List of SOP Class UIDs to propose
--- @param max_pdu        Max PDU length
--- @param timeout_s      Socket timeout in seconds
--- @param transfer_uids  Optional list of TS UIDs for presentation contexts
--- @param roles          Optional list of {uid=,scu=,scp=} SCP/SCU role
---                       selection requests (request scp=true on storage SOP
---                       classes for C-GET). Accepted roles are returned in
---                       the ac_info table (6th return value) as .roles.
--- @param tls            If true, wrap the association in TLS (DICOM-over-TLS);
---                       the peer certificate is returned in ac_info.cert.
--- @return ok, sock_or_err, pctx_map, server_max_pdu, elapsed_ms, ac_info
-function do_associate(host, port, called_ae, calling_ae, sop_classes, max_pdu,
-    timeout_s, transfer_uids, roles, tls)
-  if tls == nil then tls = tls_enabled(port) end
-  local sock = new_sock(timeout_s)
-  local t0 = nmap.clock_ms()
-  local ok, err = tcp_connect(sock, host, port, tls)
-  if not ok then
-    stdnse.debug2("DICOM: do_associate connect failed: %s", tostring(err))
-    sock:close()
-    return false, "CONN_REFUSED", nil, nil, nmap.clock_ms() - t0
-  end
-
-  local assoc_rq = build_assoc_rq(called_ae, calling_ae, sop_classes, max_pdu,
-      transfer_uids, roles)
-  ok, err = tcp_send(sock, assoc_rq)
-  if not ok then
-    stdnse.debug2("DICOM: do_associate send failed: %s", tostring(err))
-    sock:close()
-    return false, "SEND_FAILED", nil, nil, nmap.clock_ms() - t0
-  end
-
-  local resp
-  ok, resp = recv_pdu(sock, timeout_s)
-  local elapsed = nmap.clock_ms() - t0
-  if not ok then
-    do_abort(sock)
-    return false, resp, nil, nil, elapsed
-  end
-
-  local pdu_type = string.byte(resp, 1)
-  if pdu_type == PDU_CODES.ASSOCIATE_ACCEPT then
-    local ac_info = parse_assoc_ac(resp)
-    if tls then ac_info.cert = get_cert(sock) end
-    return true, sock, ac_info.pctxs, ac_info.max_pdu, elapsed, ac_info
-  elseif pdu_type == PDU_CODES.ASSOCIATE_REJECT then
-    sock:close()
-    local result_v, source, reason = 0, 0, 0
-    if #resp >= 10 then
-      result_v = string.byte(resp, 8)
-      source   = string.byte(resp, 9)
-      reason   = string.byte(resp, 10)
-    end
-    return false,
-      string.format("REJECT(result=%d,source=%d,reason=%d)", result_v, source,
-          reason),
-      nil, nil, elapsed
-  elseif pdu_type == PDU_CODES.ABORT then
-    sock:close()
-    return false, "A-ABORT", nil, nil, elapsed
-  else
-    do_abort(sock, 2, 2)
-    return false,
-      string.format("UNEXPECTED_PDU(0x%02X)", pdu_type),
-      nil, nil, elapsed
-  end
-end
-
---- Send A-ABORT (PS3.8 section 9.3.8) and close the socket (best-effort).
--- Frees the association slot immediately on error/timeout paths instead of
--- leaving the SCP waiting for its ARTIM/idle timer.
--- @param sock   Nmap socket
--- @param source Abort source byte (default: 0 = DICOM UL service-user)
--- @param reason Reason/diag byte (default: 0 = not-specified)
-function do_abort(sock, source, reason)
-  if not sock then return end
-  source = source or 0
-  reason = reason or 0
-  pcall(tcp_send, sock, string.pack(">B B I4 B B B B",
-    PDU_CODES.ABORT, 0x00, 0x04, 0x00, 0x00, source, reason))
-  pcall(sock.close, sock)
-end
-
---- Send A-RELEASE-RQ and wait for A-RELEASE-RP (best-effort).
--- Falls back to A-ABORT if the release response never arrives so the SCP
--- frees the association slot promptly.
--- @param sock      Nmap socket
--- @param timeout_s Optional timeout in seconds (default: 3)
-function do_release(sock, timeout_s)
-  if not sock then return end
-  local rel_rq = string.pack(">B B I4 I4",
-    PDU_CODES.RELEASE_REQUEST, 0x00, 0x04, 0x00000000)
-  sock:set_timeout((timeout_s or 3) * 1000)
-  local ok = tcp_send(sock, rel_rq)
-  local rok, resp = false, nil
-  if ok then
-    rok, resp = recv_pdu(sock, timeout_s or 3)
-  end
-  local ptype = rok and string.byte(resp, 1) or nil
-  if ptype == PDU_CODES.RELEASE_RESPONSE or ptype == PDU_CODES.ABORT then
-    pcall(sock.close, sock)
-  else
-    do_abort(sock)
-  end
-end
-
---- Execute fn(...) while holding the per-host DICOM association mutex.
--- Shared by associate_extended() and safe DIMSE scripts (such as
--- dicom-cfind-ls) so concurrent scripts or ports on the same PACS never
--- open parallel associations and exhaust clinical association pools.
--- @param host  Host table or IP string
--- @param fn    Function to run under the lock
--- @return      Whatever fn(...) returns
-function with_host_lock(host, fn, ...)
-  local key = type(host) == "table" and host.ip or tostring(host)
-  local mutex = nmap.mutex("dicom-association-" .. key)
-  mutex "lock"
-  local r = table.pack(pcall(fn, ...))
-  mutex "done"
-  if not r[1] then error(r[2], 0) end
-  return table.unpack(r, 2, r.n)
-end
-
---- Find the first accepted presentation context ID from a pctx map.
--- @param pctxs  Table from parse_assoc_ac {pctx_id -> {accepted,
--- transfer_syntax}}
--- @return pctx_id (int) or nil
-function pick_accepted_pctx(pctxs)
-  local sorted = {}
-  for pid, _ in pairs(pctxs) do sorted[#sorted + 1] = pid end
-  table.sort(sorted)
-  for _, pid in ipairs(sorted) do
-    if pctxs[pid].accepted then return pid end
-  end
-  return nil
-end
-
---- Get the negotiated transfer syntax for an accepted presentation context.
--- @param pctxs    Table from parse_assoc_ac
--- @param pctx_id  Presentation context ID
--- @return Transfer syntax UID string, or nil
-function get_accepted_ts(pctxs, pctx_id)
-  if pctxs and pctx_id and pctxs[pctx_id] and pctxs[pctx_id].accepted then
-    return pctxs[pctx_id].transfer_syntax
-  end
-  return nil
-end
-
------------------------------------------------------------------------
--- 13. FILE META / DATASET EXTRACTION
------------------------------------------------------------------------
-
---- Extract the DICOM dataset from a raw .dcm file.
--- Strips 128-byte preamble + "DICM" prefix and File Meta Information.
--- @param filepath Path to .dcm file
--- @return dataset_bytes, sop_class_uid, sop_instance_uid, transfer_syntax_uid,
--- err
-function read_dcm_dataset(filepath)
-  local data, err = read_file(filepath)
-  if not data then
-    return nil, nil, nil, nil, err
-  end
-
-  if #data >= 132 and data:sub(129, 132) == "DICM" then
-    local pos = 133
-    local sop_class    = ""
-    local sop_instance = ""
-    local ts_uid       = TRANSFER_SYNTAX.EXPLICIT_LE
-
-    -- Parse File Meta Information (always Explicit VR LE, group 0002).
-    -- A 5th return value carries a diagnostic string when the meta cannot be
-    -- walked cleanly (e.g. a corrupt VR); callers treat empty SOP UIDs as
-    -- "meta unparseable" rather than as a deliberate empty-UID test.
-    while pos <= #data - 8 do
-      local grp  = string.unpack("<I2", data, pos)
-      if grp ~= 0x0002 then
-        -- Clean end of File Meta: the main dataset starts here.
-        return data:sub(pos), sop_class, sop_instance, ts_uid
-      end
-      local elem = string.unpack("<I2", data, pos + 2)
-      local vr   = data:sub(pos + 4, pos + 5)
-
-      -- A File Meta element whose VR is not a real DICOM VR means the
-      -- Explicit-VR framing is corrupt. Continuing would misread the length
-      -- field, misalign, and silently drop the SOP Class/Instance UIDs (and
-      -- split the dataset at the wrong offset). Stop and report instead.
-      if not KNOWN_VRS[vr] then
-        local b1, b2 = vr:byte(1, 2)
-        local detail = string.format(
-          "File Meta (%04X,%04X) has invalid VR 0x%02X%02X at offset %d"
-          .. " -- meta parsing stopped", grp, elem, b1 or 0, b2 or 0, pos)
-        stdnse.debug1("read_dcm_dataset: %s", detail)
-        return data:sub(pos), sop_class, sop_instance, ts_uid, detail
-      end
-
-      local vlen, next_pos
-      if LONG_VRS[vr] then
-        vlen     = string.unpack("<I4", data, pos + 8)
-        next_pos = pos + 12 + vlen
-      else
-        vlen     = string.unpack("<I2", data, pos + 6)
-        next_pos = pos + 8 + vlen
-      end
-
-      -- A length that does not advance, or that overruns the buffer, is also
-      -- a corrupt-framing signal; stop rather than loop or read out of bounds.
-      if next_pos <= pos or next_pos > #data + 1 then
-        local detail = string.format(
-          "File Meta (%04X,%04X) length %d overruns buffer at offset %d"
-          .. " -- meta parsing stopped", grp, elem, vlen, pos)
-        stdnse.debug1("read_dcm_dataset: %s", detail)
-        return data:sub(pos), sop_class, sop_instance, ts_uid, detail
-      end
-
-      local val = data:sub(next_pos - vlen, next_pos - 1)
-      if elem == 0x0002 then
-        sop_class = val:gsub("%z", ""):gsub("%s+$", "")
-      elseif elem == 0x0003 then
-        sop_instance = val:gsub("%z", ""):gsub("%s+$", "")
-      elseif elem == 0x0010 then
-        ts_uid = val:gsub("%z", ""):gsub("%s+$", "")
-      end
-      pos = next_pos
-    end
-    return data:sub(pos), sop_class, sop_instance, ts_uid
-  else
-    stdnse.debug2("No DICM magic in %s -- sending raw file as dataset",
-        filepath)
-    return data, SOP_CLASS.CT_IMAGE_STORAGE, generate_fake_uid(),
-        TRANSFER_SYNTAX.EXPLICIT_LE
-  end
-end
-
---- Read a .dcm file and return its bytes VERBATIM for faithful fuzzing.
---
--- Unlike read_dcm_dataset (which strips the Part-10 preamble + File Meta and
--- returns only the main dataset), this returns the file exactly as stored, so
--- structure-, meta- and dataset-level mutations all reach the target on the
--- wire. It still parses the File Meta best-effort to recover a SOP Class,
--- SOP Instance and transfer syntax for the C-STORE command set and the
--- A-ASSOCIATE negotiation; those come back empty / default when the meta is
--- corrupt (the caller substitutes safe values).
---
--- @param filepath       path to the .dcm file.
--- @param after_preamble if true, drop the 128-byte preamble and the "DICM"
---                       magic, returning File Meta + dataset; otherwise the
---                       whole file (default).
--- @return raw_bytes (string or nil), sop_class, sop_instance, ts_uid,
---         meta_note (diagnostic string when the File Meta was unparseable,
---         else nil) or, on read failure, nil + error in the 5th slot.
-function read_dcm_raw(filepath, after_preamble)
-  local data, err = read_file(filepath)
-  if not data then
-    return nil, nil, nil, nil, err
-  end
-  -- Best-effort UID/TS discovery (reuses the hardened meta walk).
-  local _, sop_class, sop_instance, ts_uid, meta_note =
-    read_dcm_dataset(filepath)
-  local payload = data
-  if after_preamble and #data >= 132 and data:sub(129, 132) == "DICM" then
-    payload = data:sub(133)
-  end
-  return payload, sop_class, sop_instance, ts_uid, meta_note
-end
-
------------------------------------------------------------------------
--- 14. PRESENTATION CONTEXT NEGOTIATION
------------------------------------------------------------------------
+-- --- Association Engine & Host Lock ---------------------------------
 
 local DEFAULT_TIMEOUT_MS   = 3000
--- Presentation context IDs are odd integers 1-255 (PS3.8 section 9.3.2.2),
--- so one A-ASSOCIATE-RQ can carry at most 128. Some real SCPs (older DCMTK
--- builds, GE, embedded modality stacks) refuse far smaller RQ PDUs, so
--- proposals are split well below that ceiling by default.
 local MAX_PCS_PER_RQ       = 128
 local DEFAULT_MAX_PCS      = 64
 local DEFAULT_MAX_RQ_BYTES = 16384
 local DEFAULT_RETRIES      = 2
 local DEFAULT_BACKOFF_MS   = 2000
--- Pause before each follow-up association of a split proposal. SCPs can
--- free a pool slot a moment after sending A-RELEASE-RP (pynetdicom with a
--- one-slot pool rejected 4 of 10 immediate re-associations), so starting
--- the next one at once can draw a local-limit-exceeded reject.
 local BATCH_GAP_MS         = 250
 
--- A-ABORT source and reason/diag values (PS3.8 section 9.3.8). The reason
--- is only significant when the source is the UL service-provider.
-local ABORT_SOURCE_USER           = 0
-local ABORT_SOURCE_PROVIDER       = 2
-local ABORT_REASON_NOT_SPECIFIED  = 0
-local ABORT_REASON_UNEXPECTED_PDU = 2
+local ASSOC_RJ_RESULT = {
+  [1] = "rejected-permanent",
+  [2] = "rejected-transient",
+}
+local ASSOC_RJ_SOURCE = {
+  [1] = "DICOM-UL-service-user",
+  [2] = "DICOM-UL-service-provider-ACSE",
+  [3] = "DICOM-UL-service-provider-Presentation",
+}
+local ASSOC_RJ_REASON = {
+  [1] = {
+    [1] = "no-reason-given",
+    [2] = "application-context-not-supported",
+    [3] = "calling-AE-title-not-recognized",
+    [7] = "called-AE-title-not-recognized",
+  },
+  [2] = {
+    [1] = "no-reason-given",
+    [2] = "protocol-version-not-supported",
+  },
+  [3] = {
+    [0] = "reserved",
+    [1] = "temporary-congestion",
+    [2] = "local-limit-exceeded",
+  },
+}
 
 local function nonempty(s)
   if s == "" then return nil end
   return s
 end
 
--- Open transport for one association, honoring opts.tls, dicom.tls, and -sV.
-local function connect(host, port, opts)
-  local tls
-  if opts and opts.tls ~= nil then
-    tls = opts.tls
-  else
-    tls = tls_enabled(port)
-  end
-  local timeout = math.max(100, math.floor(
-      tonumber(opts and opts.timeout_ms) or DEFAULT_TIMEOUT_MS))
-  local sock = nmap.new_socket()
-  sock:set_timeout(timeout)
-  local ok, err = tcp_connect(sock, host, port, tls)
-  if not ok then
-    sock:close()
-    return false, "DICOM: Failed to connect to host: " .. tostring(err)
-  end
-  if tls then stdnse.debug1("DICOM: Using DICOM-over-TLS") end
-  return true, {
-    sock = sock, tls = tls, carry = "", timeout_s = timeout / 1000,
-  }
-end
-
-local function recv(conn)
-  local ok, data, remaining = recv_pdu(conn.sock, conn.timeout_s, conn.carry)
-  conn.carry = remaining or ""
-  return ok, data
-end
-
--- Close the transport once; repeat calls are no-ops so error paths can tear
--- down unconditionally.
-local function close(conn)
-  if not conn.closed then
-    conn.closed = true
-    conn.sock:close()
-  end
-end
-
--- Send A-ABORT and close. Used on every error path once the A-ASSOCIATE-RQ
--- is out, so the SCP frees the association slot immediately instead of
--- holding it until its own ARTIM or idle timer fires. Best-effort: send
--- errors are ignored.
-local function abort(conn, source, reason)
-  if conn.closed then return end
-  source = source or ABORT_SOURCE_USER
-  reason = reason or ABORT_REASON_NOT_SPECIFIED
-  stdnse.debug1("DICOM: Sending A-ABORT (source=%d, reason=%d)", source, reason)
-  tcp_send(conn.sock, string.pack(">B B I4 B B B B",
-      PDU_CODES.ABORT, 0, 4, 0, 0, source, reason))
-  close(conn)
-end
-
--- Close an accepted association with A-RELEASE-RQ and wait for A-RELEASE-RP
--- (PS3.8 sections 9.1, 9.3.6). Skipping the release makes SCPs log an
--- abort, which fires abort-rate alerts in clinical environments. If the RP
--- never arrives (timeout, stray PDU), fall back to A-ABORT rather than
--- leaving the association half-released on the SCP.
-local function release(conn)
-  local ok, resp = tcp_send(conn.sock, string.pack(">B B I4 I4",
-      PDU_CODES.RELEASE_REQUEST, 0, 4, 0))
-  if ok then
-    ok, resp = recv(conn)
-  end
-  local resp_type = ok and string.byte(resp, 1) or nil
-  if resp_type == PDU_CODES.RELEASE_RESPONSE
-      or resp_type == PDU_CODES.ABORT then
-    close(conn)
-  else
-    stdnse.debug1("DICOM: No A-RELEASE-RP (%s); aborting",
-        ok and ("got PDU type " .. tostring(resp_type)) or tostring(resp))
-    abort(conn)
-  end
-end
-
--- Decode an A-ASSOCIATE-RJ PDU (PS3.8 Table 9-21). The body bytes after the
--- 6-byte PDU header are: reserved, result, source, reason/diag.
+-- Decode an A-ASSOCIATE-RJ PDU (PS3.8 Table 9-21).
 local function decode_reject(pdu)
   local result, source, reason
   if #pdu >= 10 then
@@ -2587,151 +1924,372 @@ local function decode_reject(pdu)
   }
 end
 
--- Run one association over a connected transport: send the A-ASSOCIATE-RQ,
--- read the reply, then release. Every exit either ends cleanly (release
--- completed, or the SCP already ended it with A-ASSOCIATE-RJ / A-ABORT) or
--- sends A-ABORT. On accept returns true, nil, results, info where
--- results[k] is the outcome of pcs[k].
-local function negotiate(conn, calling_aet, called_aet, pcs, max_pdu,
-    no_release)
-  local ok, err = tcp_send(conn.sock,
-      build_assoc_rq(called_aet, calling_aet, pcs, max_pdu or MAX_PDU_DEFAULT))
-  if not ok then
-    abort(conn)
-    return false, "Couldn't send ASSOCIATE request: " .. tostring(err)
-  end
-
-  local resp
-  ok, resp = recv(conn)
-  if not ok then
-    -- Timeout or short read: the SCP may still hold a half-open association.
-    abort(conn)
-    return false, "Couldn't read ASSOCIATE response: " .. tostring(resp)
-  end
-
-  local resp_type = string.byte(resp, 1)
-  if resp_type == PDU_CODES.ASSOCIATE_REJECT then
-    -- The SCP closes the transport after A-ASSOCIATE-RJ; nothing to abort.
-    close(conn)
-    return false, decode_reject(resp)
-  elseif resp_type == PDU_CODES.ABORT then
-    close(conn)
-    return false, string.format("Received A-ABORT (source=%s, reason=%s)",
-        tostring(string.byte(resp, 9)), tostring(string.byte(resp, 10)))
-  elseif resp_type ~= PDU_CODES.ASSOCIATE_ACCEPT then
-    abort(conn, ABORT_SOURCE_PROVIDER, ABORT_REASON_UNEXPECTED_PDU)
-    return false, "Received unexpected response PDU type: "
-        .. tostring(resp_type)
-  end
-
-  local ac = parse_assoc_ac(resp)
-  -- Grab the peer certificate before the socket closes.
-  local cert = conn.tls and get_cert(conn.sock) or nil
-
-  if no_release then
-    abort(conn)
-  else
-    release(conn)
-  end
-
-  local results = {}
-  for k in ipairs(pcs) do
-    local pc_id = 2 * k - 1
-    local pc = ac.pctxs[pc_id] or {}
-    results[k] = {
-      pc_id       = pc_id,
-      result      = pc.result,
-      accepted_ts = pc.accepted and nonempty(pc.transfer_syntax) or nil,
-    }
-  end
-  return true, nil, results, {
-    max_pdu      = ac.max_pdu,
-    impl_uid     = nonempty(ac.impl_class_uid),
-    impl_version = nonempty(ac.impl_version),
-    tls          = conn.tls,
-    cert         = cert,
-  }
-end
-
--- One association attempt. A Lua error mid-negotiation (say, a parser bug
--- tripped by a malformed A-ASSOCIATE-AC) still sends A-ABORT before it
--- propagates.
-local function associate_once(host, port, calling_aet, called_aet, pcs, opts)
-  local status, conn = connect(host, port, opts)
-  if not status then
-    return false, conn
-  end
-  local r = table.pack(pcall(negotiate, conn, calling_aet, called_aet, pcs,
-      opts and opts.max_pdu, opts and opts.no_release))
-  if not r[1] then
-    abort(conn)
-    error(r[2], 0)
-  end
-  return table.unpack(r, 2, r.n)
-end
-
 -- A-ASSOCIATE-RJ from the UL service-provider (presentation related) with
--- temporary-congestion or local-limit-exceeded: the SCP's association pool
--- is full, so a later attempt may succeed (PS3.8 section 9.3.4).
+-- temporary-congestion or local-limit-exceeded (PS3.8 section 9.3.4).
 local function is_busy_reject(err)
   return type(err) == "table" and err.source == 3
       and (err.reason == 1 or err.reason == 2)
 end
 
-local function associate_with_retry(host, port, calling_aet, called_aet, pcs,
-    opts)
-  local retries = math.max(0, math.floor(
-      tonumber(opts and opts.retries) or DEFAULT_RETRIES))
-  local backoff = math.max(0,
-      tonumber(opts and opts.backoff_ms) or DEFAULT_BACKOFF_MS)
-  local r
-  for attempt = 0, retries do
-    if attempt > 0 then
-      local delay = math.floor(backoff * 2 ^ (attempt - 1))
-      stdnse.debug1("DICOM: SCP busy (%s); retry %d/%d in %d ms",
-          r[2].reason_text or "?", attempt, retries, delay)
-      stdnse.sleep(delay / 1000)
-    end
-    r = table.pack(
-        associate_once(host, port, calling_aet, called_aet, pcs, opts))
-    if r[1] or not is_busy_reject(r[2]) then break end
+-- Whether port is expected to speak DICOM-over-TLS (prevents false mTLS
+-- diagnostics on non-DICOM HTTPS services).
+local function is_expected_dicom_tls_port(port, explicit_tls)
+  local vname = type(port) == "table" and port.version and port.version.name
+  if vname == "dicom-tls" or vname == "dicom" then return true end
+  if vname and vname ~= "" and vname ~= "unknown" then return false end
+  if explicit_tls or stdnse.get_script_args("dicom.tls") ~= nil then
+    return true
   end
-  return table.unpack(r, 1, r.n)
+  if type(port) ~= "table" then return false end
+  return tonumber(port.number) == 2762
+      or port.service == "dicom-tls" or port.service == "dicom"
 end
 
--- Serialize associations to one host across every script in the run. SCPs
--- cap concurrent associations (often 10-50, shared with modalities and
--- workstations), and parallel NSE threads -- several DICOM ports on one
--- PACS, or several DICOM scripts at once -- could otherwise fill the pool
--- and lock out clinical traffic. The lock is held through retry backoff so
--- the wait is genuinely quiet on the wire.
-local function associate_serialized(host, port, calling_aet, called_aet, pcs,
-    opts)
-  return with_host_lock(host, associate_with_retry, host, port, calling_aet,
-      called_aet, pcs, opts)
+--- Send A-ABORT (PS3.8 section 9.3.8) and close the socket (best-effort).
+-- @param sock   Nmap socket
+-- @param source Abort source byte (default: 0 = DICOM UL service-user)
+-- @param reason Reason/diag byte (default: 0 = not-specified)
+function do_abort(sock, source, reason)
+  if not sock then return end
+  source = source or 0
+  reason = reason or 0
+  pcall(tcp_send, sock, string.pack(">B B I4 B B B B",
+      PDU_CODES.ABORT, 0x00, 0x04, 0x00, 0x00, source, reason))
+  pcall(sock.close, sock)
 end
+
+--- Send A-RELEASE-RQ and wait for A-RELEASE-RP (best-effort).
+-- Falls back to A-ABORT if the release response never arrives.
+-- @param sock      Nmap socket
+-- @param timeout_s Optional timeout in seconds (default: 3)
+function do_release(sock, timeout_s)
+  if not sock then return end
+  local t = timeout_s or 3
+  sock:set_timeout(math.max(100, math.floor(t * 1000)))
+  local ok = tcp_send(sock, string.pack(">B B I4 I4",
+      PDU_CODES.RELEASE_REQUEST, 0x00, 0x04, 0x00000000))
+  local rok, resp = false, nil
+  if ok then rok, resp = recv_pdu(sock, t) end
+  local ptype = rok and string.byte(resp, 1) or nil
+  if ptype == PDU_CODES.RELEASE_RESPONSE or ptype == PDU_CODES.ABORT then
+    pcall(sock.close, sock)
+  else
+    do_abort(sock)
+  end
+end
+
+-- Tracks current coroutine owner and depth per host key so with_host_lock()
+-- is safely reentrant (nmap.mutex is non-recursive).
+local LOCK_OWNERS = {}
+
+--- Execute fn(...) while holding the per-host DICOM association mutex.
+-- Shared across scripts so concurrent threads on one PACS never exhaust
+-- clinical association pools. Reentrant within the same coroutine.
+-- @param host Host table or IP string
+-- @param fn   Function to run under the lock
+-- @return Whatever fn(...) returns
+function with_host_lock(host, fn, ...)
+  local key = type(host) == "table" and host.ip or tostring(host)
+  local co = coroutine.running()
+  local owner = LOCK_OWNERS[key]
+  if owner and owner.co == co then
+    owner.depth = owner.depth + 1
+    local r = table.pack(pcall(fn, ...))
+    owner.depth = owner.depth - 1
+    if not r[1] then error(r[2], 0) end
+    return table.unpack(r, 2, r.n)
+  end
+  local mutex = nmap.mutex("dicom-association-" .. key)
+  mutex "lock"
+  LOCK_OWNERS[key] = { co = co, depth = 1 }
+  local r = table.pack(pcall(fn, ...))
+  LOCK_OWNERS[key] = nil
+  mutex "done"
+  if not r[1] then error(r[2], 0) end
+  return table.unpack(r, 2, r.n)
+end
+
+-- Perform a single A-ASSOCIATE-RQ / reply exchange. Leaves the socket open
+-- on accept; always closes or aborts on failure.
+local function associate_raw(host, port, called_ae, calling_ae, sop_classes,
+    max_pdu, timeout_ms, transfer_uids, roles, tls)
+  local explicit_tls = (tls == true)
+  if tls == nil then tls = tls_enabled(port) end
+  local tms = math.max(100, math.floor(tonumber(timeout_ms)
+      or DEFAULT_TIMEOUT_MS))
+  local sock = nmap.new_socket()
+  sock:set_timeout(tms)
+  local t0 = nmap.clock_ms()
+
+  local ok, err = tcp_connect(sock, host, port, tls)
+  if not ok then
+    pcall(sock.close, sock)
+    -- Only flag mTLS on connect failure when -sV already confirmed an SSL
+    -- tunnel and OpenSSL returned a handshake ERROR (not TIMEOUT/refused).
+    local confirmed_ssl = type(port) == "table" and port.version
+        and port.version.service_tunnel == "ssl"
+    local mtls = tls and confirmed_ssl
+        and is_expected_dicom_tls_port(port, explicit_tls)
+        and tostring(err or "") == "ERROR"
+    return {
+      ok = false, code = "CONN_REFUSED", tls = tls, mtls = mtls,
+      err = "DICOM: Failed to connect to host: " .. tostring(err),
+      elapsed = nmap.clock_ms() - t0,
+    }
+  end
+  if tls then stdnse.debug1("DICOM: Using DICOM-over-TLS") end
+
+  -- Grab peer certificate right after TLS handshake so TLS 1.3 post-handshake
+  -- certificate_required alerts still prove TLS handshook.
+  local cert = tls and get_cert(sock) or nil
+  local rq = build_assoc_rq(called_ae, calling_ae, sop_classes,
+      max_pdu or MAX_PDU_DEFAULT, transfer_uids, roles)
+  ok, err = tcp_send(sock, rq)
+  if not ok then
+    do_abort(sock)
+    local mtls = tls and cert ~= nil
+        and is_expected_dicom_tls_port(port, explicit_tls)
+    return {
+      ok = false, code = "SEND_FAILED", tls = tls, cert = cert, mtls = mtls,
+      err = "Couldn't send ASSOCIATE request: " .. tostring(err),
+      elapsed = nmap.clock_ms() - t0,
+    }
+  end
+
+  local resp
+  ok, resp = recv_pdu(sock, tms / 1000)
+  local elapsed = nmap.clock_ms() - t0
+  if not ok then
+    do_abort(sock)
+    local rs = tostring(resp or "")
+    local mtls = tls and cert ~= nil
+        and is_expected_dicom_tls_port(port, explicit_tls)
+        and rs ~= "TIMEOUT"
+        and not rs:find("PDU_TOO_LARGE", 1, true)
+        and not rs:find("TRUNCATED_PDU", 1, true)
+    return {
+      ok = false, code = rs, tls = tls, cert = cert, mtls = mtls,
+      err = "Couldn't read ASSOCIATE response: " .. rs,
+      elapsed = elapsed,
+    }
+  end
+
+  local pdu_type = string.byte(resp, 1)
+  if pdu_type == PDU_CODES.ASSOCIATE_ACCEPT then
+    local pok, ac = pcall(parse_assoc_ac, resp)
+    if not pok then
+      do_abort(sock)
+      error(ac, 0)
+    end
+    ac.tls = tls
+    ac.cert = cert
+    return { ok = true, sock = sock, ac = ac, elapsed = elapsed }
+  elseif pdu_type == PDU_CODES.ASSOCIATE_REJECT then
+    pcall(sock.close, sock)
+    local rj = decode_reject(resp)
+    return {
+      ok = false, err = rj, tls = tls, cert = cert, elapsed = elapsed,
+      code = string.format("REJECT(result=%d,source=%d,reason=%d)",
+          rj.result or 0, rj.source or 0, rj.reason or 0),
+    }
+  elseif pdu_type == PDU_CODES.ABORT then
+    pcall(sock.close, sock)
+    return {
+      ok = false, code = "A-ABORT", tls = tls, cert = cert, elapsed = elapsed,
+      err = string.format("Received A-ABORT (source=%s, reason=%s)",
+          tostring(string.byte(resp, 9)), tostring(string.byte(resp, 10))),
+    }
+  end
+
+  do_abort(sock, 2, 2)
+  return {
+    ok = false, pdu_type = pdu_type, tls = tls, cert = cert, elapsed = elapsed,
+    code = string.format("UNEXPECTED_PDU(0x%02X)", pdu_type),
+    err = "Received unexpected response PDU type: " .. tostring(pdu_type),
+  }
+end
+
+-- Retry associate_raw() with exponential backoff on transient SCP busy rejects.
+local function associate_retry(host, port, called_ae, calling_ae, sop_classes,
+    max_pdu, timeout_ms, transfer_uids, roles, tls, retries, backoff_ms)
+  local n = math.max(0, math.floor(tonumber(retries) or 0))
+  local base_ms = math.max(0, tonumber(backoff_ms) or DEFAULT_BACKOFF_MS)
+  local res
+  for attempt = 0, n do
+    if attempt > 0 then
+      local delay = math.floor(base_ms * 2 ^ (attempt - 1))
+      stdnse.debug1("DICOM: SCP busy (%s); retry %d/%d in %d ms",
+          res.err.reason_text or "?", attempt, n, delay)
+      stdnse.sleep(delay / 1000)
+    end
+    res = associate_raw(host, port, called_ae, calling_ae, sop_classes,
+        max_pdu, timeout_ms, transfer_uids, roles, tls)
+    if res.ok or not is_busy_reject(res.err) then break end
+  end
+  return res
+end
+
+--- Perform A-ASSOCIATE-RQ and parse A-ASSOCIATE-AC, keeping the socket open.
+-- @param host          Nmap host object
+-- @param port          Nmap port object
+-- @param called_ae     Called AE Title
+-- @param calling_ae    Calling AE Title
+-- @param sop_classes   List of SOP Class UIDs to propose
+-- @param max_pdu       Max PDU length
+-- @param timeout_s     Socket timeout in seconds
+-- @param transfer_uids Optional list of TS UIDs for presentation contexts
+-- @param roles         Optional list of {uid=,scu=,scp=} role-selection entries
+-- @param tls           Optional TLS boolean (nil honors dicom.tls / port)
+-- @param retries       Optional retries on SCP busy rejects (default: 0)
+-- @return ok, sock_or_err, pctx_map, server_max_pdu, elapsed_ms, ac_info
+function do_associate(host, port, called_ae, calling_ae, sop_classes, max_pdu,
+    timeout_s, transfer_uids, roles, tls, retries)
+  local res = associate_retry(host, port, called_ae, calling_ae, sop_classes,
+      max_pdu, (timeout_s or 10) * 1000, transfer_uids, roles, tls,
+      retries or 0, DEFAULT_BACKOFF_MS)
+  if res.ok then
+    return true, res.sock, res.ac.pctxs, res.ac.max_pdu, res.elapsed, res.ac
+  end
+  return false, res.code, nil, nil, res.elapsed
+end
+
+--- Find the first accepted presentation context ID from a pctx map.
+-- @param pctxs Table from parse_assoc_ac {pctx_id -> {accepted,
+--              transfer_syntax}}
+-- @return pctx_id (int) or nil
+function pick_accepted_pctx(pctxs)
+  local sorted = {}
+  for pid, _ in pairs(pctxs) do sorted[#sorted + 1] = pid end
+  table.sort(sorted)
+  for _, pid in ipairs(sorted) do
+    if pctxs[pid].accepted then return pid end
+  end
+  return nil
+end
+
+--- Get the negotiated transfer syntax for an accepted presentation context.
+-- @param pctxs   Table from parse_assoc_ac
+-- @param pctx_id Presentation context ID
+-- @return Transfer syntax UID string, or nil
+function get_accepted_ts(pctxs, pctx_id)
+  if pctxs and pctx_id and pctxs[pctx_id] and pctxs[pctx_id].accepted then
+    return pctxs[pctx_id].transfer_syntax
+  end
+  return nil
+end
+
+-----------------------------------------------------------------------
+-- 13. FILE META / DATASET EXTRACTION
+-----------------------------------------------------------------------
+
+-- Walk Part 10 File Meta Information (Explicit VR LE, group 0002).
+-- Returns dataset_offset, sop_class, sop_instance, ts_uid, meta_note.
+local function parse_part10_meta(data)
+  local pos = 133
+  local sop_class, sop_instance = "", ""
+  local ts_uid = TRANSFER_SYNTAX.EXPLICIT_LE
+  while pos <= #data - 8 do
+    local grp = string.unpack("<I2", data, pos)
+    if grp ~= 0x0002 then
+      return pos, sop_class, sop_instance, ts_uid, nil
+    end
+    local elem = string.unpack("<I2", data, pos + 2)
+    local vr   = data:sub(pos + 4, pos + 5)
+    if not KNOWN_VRS[vr] then
+      local b1, b2 = vr:byte(1, 2)
+      local detail = string.format(
+          "File Meta (%04X,%04X) has invalid VR 0x%02X%02X at offset %d",
+          grp, elem, b1 or 0, b2 or 0, pos)
+      stdnse.debug1("parse_part10_meta: %s", detail)
+      return pos, sop_class, sop_instance, ts_uid, detail
+    end
+    local vlen, next_pos
+    if LONG_VRS[vr] then
+      vlen     = string.unpack("<I4", data, pos + 8)
+      next_pos = pos + 12 + vlen
+    else
+      vlen     = string.unpack("<I2", data, pos + 6)
+      next_pos = pos + 8 + vlen
+    end
+    if next_pos <= pos or next_pos > #data + 1 then
+      local detail = string.format(
+          "File Meta (%04X,%04X) length %d overruns buffer at offset %d",
+          grp, elem, vlen, pos)
+      stdnse.debug1("parse_part10_meta: %s", detail)
+      return pos, sop_class, sop_instance, ts_uid, detail
+    end
+    local val = data:sub(next_pos - vlen, next_pos - 1)
+    if elem == 0x0002 then
+      sop_class = val:gsub("%z", ""):gsub("%s+$", "")
+    elseif elem == 0x0003 then
+      sop_instance = val:gsub("%z", ""):gsub("%s+$", "")
+    elseif elem == 0x0010 then
+      ts_uid = val:gsub("%z", ""):gsub("%s+$", "")
+    end
+    pos = next_pos
+  end
+  return pos, sop_class, sop_instance, ts_uid, nil
+end
+
+--- Extract the DICOM dataset from a raw .dcm file.
+-- Strips the 128-byte preamble, "DICM" magic, and File Meta Information.
+-- @param filepath Path to .dcm file
+-- @return dataset_bytes, sop_class_uid, sop_instance_uid, transfer_syntax_uid,
+--         err
+function read_dcm_dataset(filepath)
+  local data, err = read_file(filepath)
+  if not data then return nil, nil, nil, nil, err end
+  if #data >= 132 and data:sub(129, 132) == "DICM" then
+    local pos, sc, si, ts, note = parse_part10_meta(data)
+    return data:sub(pos), sc, si, ts, note
+  end
+  stdnse.debug2("No DICM magic in %s -- sending raw file as dataset", filepath)
+  return data, SOP_CLASS.CT_IMAGE_STORAGE, generate_fake_uid(),
+      TRANSFER_SYNTAX.EXPLICIT_LE
+end
+
+--- Read a .dcm file and return its bytes verbatim along with File Meta UIDs.
+-- @param filepath       Path to the .dcm file
+-- @param after_preamble If true, drop the 128-byte preamble and "DICM" magic
+-- @return raw_bytes (string or nil), sop_class, sop_instance, ts_uid,
+--         meta_note_or_err
+function read_dcm_raw(filepath, after_preamble)
+  local data, err = read_file(filepath)
+  if not data then return nil, nil, nil, nil, err end
+  local has_dicm = (#data >= 132 and data:sub(129, 132) == "DICM")
+  local sc, si, ts, note
+  if has_dicm then
+    local pos
+    pos, sc, si, ts, note = parse_part10_meta(data)
+    if not pos then return nil, nil, nil, nil, note end
+  else
+    sc, si, ts = SOP_CLASS.CT_IMAGE_STORAGE, generate_fake_uid(),
+        TRANSFER_SYNTAX.EXPLICIT_LE
+  end
+  local payload = (after_preamble and has_dicm) and data:sub(133) or data
+  return payload, sc, si, ts, note
+end
+
+-----------------------------------------------------------------------
+-- 14. PRESENTATION CONTEXT NEGOTIATION & ASSOCIATION CACHE
+-----------------------------------------------------------------------
 
 -- A-ASSOCIATE-RQ size before any presentation context items.
 local RQ_BASE_LEN = #build_assoc_rq("", "", {}, MAX_PDU_DEFAULT)
 
--- Follow-up associations also propose Verification, which virtually every
--- SCP accepts. SCPs that reject or abort a request with no acceptable
--- context (pynetdicom aborts) would otherwise turn "nothing in this batch is
--- supported" into a failed association.
+-- Anchor Verification context added to follow-up batches so SCPs that abort
+-- requests with zero acceptable contexts still return per-context results.
 local ANCHOR_PC = {
   abstract_syntax   = SOP_CLASS.VERIFICATION,
   transfer_syntaxes = { TRANSFER_SYNTAX.IMPLICIT_LE },
 }
 
--- Encoded length of one presentation context item. The PC ID is a fixed
--- one-byte field, so a placeholder ID gives the exact size.
 local function pc_item_len(pc)
   return #mk_pres_ctx(1, pc.abstract_syntax, pc.transfer_syntaxes)
 end
 
 -- Split proposal indices into per-association batches under max_pcs and
--- max_bytes. Batches after the first start with the anchor (index 0). A
--- context too large to share an RQ still goes out, in a batch of its own.
+-- max_bytes. Batches after the first start with the anchor (index 0).
 local function plan_batches(pcs, max_pcs, max_bytes)
   local anchor_len = pc_item_len(ANCHOR_PC)
   local batches = {}
@@ -2758,22 +2316,46 @@ local function err_text(err)
   return tostring(err)
 end
 
----
--- Proposes presentation contexts (each with its own transfer syntaxes) and
--- reports the SCP's per-context answer, serializing associations per host.
---
--- Proposals exceeding max_pcs (default 64) or max_rq_bytes (default 16384)
--- are split across sequential associations; accepted associations close
--- cleanly with A-RELEASE-RQ unless opts.no_release is set.
---
--- @param host Host table
--- @param port Port table
--- @param calling_aet Calling AE Title (default: dicom.calling_aet, ECHOSCU)
--- @param called_aet  Called AE Title (default: dicom.called_aet, ANY-SCP)
--- @param presentation_contexts List of
---        {abstract_syntax = uid, transfer_syntaxes = {uid, ...}}
--- @param opts Optional table overriding {max_pcs, max_rq_bytes, max_pdu,
---             timeout_ms, retries, backoff_ms, no_release, tls}
+local function cache_assoc(host, port, called_aet, entry)
+  if type(host) ~= "table" or type(port) ~= "table" or not host.registry then
+    return
+  end
+  host.registry.dicom = host.registry.dicom or {}
+  local key = port.number .. "\0" .. called_aet
+  local prev = host.registry.dicom[key]
+  if prev and prev.ok and not entry.ok then return end
+  host.registry.dicom[key] = entry
+end
+
+--- Retrieve a cached A-ASSOCIATE outcome from host.registry.dicom.
+-- Populated by associate_extended() so scripts running later in the same scan
+-- (such as dicom-ping after dicom-info in -sC) reuse the result without
+-- opening a second association on the wire.
+-- @param host       Host table
+-- @param port       Port table
+-- @param called_aet Called AE Title (default: dicom.called_aet, ANY-SCP)
+-- @return Cached entry {ok, err, info, called_aet, calling_aet}, or nil
+function get_cached_assoc(host, port, called_aet)
+  if type(host) ~= "table" or type(port) ~= "table"
+      or not host.registry or not host.registry.dicom then
+    return nil
+  end
+  called_aet = called_aet or stdnse.get_script_args("dicom.called_aet")
+      or "ANY-SCP"
+  return host.registry.dicom[port.number .. "\0" .. called_aet]
+end
+
+--- Propose presentation contexts and report per-context SCP answers.
+-- Serializes associations per host (holding one lock across split batches
+-- and inter-batch pauses) and closes accepted associations with A-RELEASE-RQ.
+-- @param host                  Host table
+-- @param port                  Port table
+-- @param calling_aet           Calling AE Title (default: ECHOSCU)
+-- @param called_aet            Called AE Title (default: ANY-SCP)
+-- @param presentation_contexts List of {abstract_syntax=, transfer_syntaxes=}
+-- @param opts                  Optional overrides {max_pcs, max_rq_bytes,
+--                              max_pdu, timeout_ms, retries, backoff_ms,
+--                              tls, no_cache}
 -- @return ok (bool), err (nil, string, or reject table), pc_results, info
 function associate_extended(host, port, calling_aet, called_aet,
     presentation_contexts, opts)
@@ -2789,11 +2371,16 @@ function associate_extended(host, port, calling_aet, called_aet,
         "Calling/Called Application Entity Title must be at most 16 bytes"
   end
 
-  local max_pcs = math.floor(
-      tonumber(opts and opts.max_pcs) or DEFAULT_MAX_PCS)
-  max_pcs = math.max(2, math.min(MAX_PCS_PER_RQ, max_pcs))
+  local max_pcs = math.max(2, math.min(MAX_PCS_PER_RQ, math.floor(
+      tonumber(opts and opts.max_pcs) or DEFAULT_MAX_PCS)))
   local max_bytes = tonumber(opts and opts.max_rq_bytes)
       or DEFAULT_MAX_RQ_BYTES
+  local timeout_ms = math.max(100, math.floor(
+      tonumber(opts and opts.timeout_ms) or DEFAULT_TIMEOUT_MS))
+  local retries = tonumber(opts and opts.retries) or DEFAULT_RETRIES
+  local backoff_ms = tonumber(opts and opts.backoff_ms) or DEFAULT_BACKOFF_MS
+  local tls = opts and opts.tls
+  local max_pdu = opts and opts.max_pdu
 
   local batches = plan_batches(presentation_contexts, max_pcs, max_bytes)
   if #batches > 1 then
@@ -2802,32 +2389,68 @@ function associate_extended(host, port, calling_aet, called_aet,
         #presentation_contexts, #batches)
   end
 
+  local ok_all, first_err, fail_info
   local pc_results, info, errors, accepted = {}, nil, {}, 0
-  for b, batch in ipairs(batches) do
-    local pcs = {}
-    for k, i in ipairs(batch) do
-      pcs[k] = (i == 0) and ANCHOR_PC or presentation_contexts[i]
+
+  with_host_lock(host, function()
+    for b, batch in ipairs(batches) do
+      local pcs = {}
+      for k, i in ipairs(batch) do
+        pcs[k] = (i == 0) and ANCHOR_PC or presentation_contexts[i]
+      end
+      if b > 1 then
+        stdnse.sleep(BATCH_GAP_MS / 1000)
+      end
+      local res = associate_retry(host, port, called_aet, calling_aet, pcs,
+          max_pdu, timeout_ms, nil, nil, tls, retries, backoff_ms)
+      if not res.ok then
+        if b == 1 then
+          ok_all = false
+          first_err = res.err
+          fail_info = {
+            tls = res.tls, cert = res.cert,
+            mtls = res.mtls, pdu_type = res.pdu_type,
+          }
+          return
+        end
+        errors[#errors + 1] = string.format("association %d of %d failed: %s",
+            b, #batches, err_text(res.err))
+        break
+      end
+      do_release(res.sock, timeout_ms / 1000)
+      accepted = accepted + 1
+      info = info or {
+        max_pdu      = res.ac.max_pdu,
+        impl_uid     = nonempty(res.ac.impl_class_uid),
+        impl_version = nonempty(res.ac.impl_version),
+        tls          = res.ac.tls,
+        cert         = res.ac.cert,
+      }
+      for k, i in ipairs(batch) do
+        if i > 0 then
+          local pc_id = 2 * k - 1
+          local pc = res.ac.pctxs[pc_id] or {}
+          pc_results[i] = {
+            pc_id       = pc_id,
+            result      = pc.result,
+            accepted_ts = pc.accepted and nonempty(pc.transfer_syntax) or nil,
+          }
+        end
+      end
     end
-    if b > 1 then
-      stdnse.sleep(BATCH_GAP_MS / 1000)
+    ok_all = true
+  end)
+
+  if not ok_all then
+    if not (opts and opts.no_cache) then
+      cache_assoc(host, port, called_aet, {
+        ok = false, err = first_err, info = fail_info,
+        called_aet = called_aet, calling_aet = calling_aet,
+      })
     end
-    local ok, err, results, batch_info =
-        associate_serialized(host, port, calling_aet, called_aet, pcs, opts)
-    if not ok then
-      if b == 1 then return false, err end
-      errors[#errors + 1] = string.format("association %d of %d failed: %s",
-          b, #batches, err_text(err))
-      break
-    end
-    accepted = accepted + 1
-    info = info or batch_info
-    for k, i in ipairs(batch) do
-      if i > 0 then pc_results[i] = results[k] end
-    end
+    return false, first_err, nil, fail_info
   end
 
-  -- Attach the proposal to each result so the caller doesn't need to
-  -- cross-reference.
   for i, pc in ipairs(presentation_contexts) do
     local r = pc_results[i] or {}
     r.abstract_syntax   = pc.abstract_syntax
@@ -2838,6 +2461,12 @@ function associate_extended(host, port, calling_aet, called_aet,
   info.associations = accepted
   info.associations_planned = #batches
   info.errors = (#errors > 0) and errors or nil
+  if not (opts and opts.no_cache) then
+    cache_assoc(host, port, called_aet, {
+      ok = true, info = info,
+      called_aet = called_aet, calling_aet = calling_aet,
+    })
+  end
   return true, nil, pc_results, info
 end
 
@@ -2950,33 +2579,35 @@ local function identify_toolkit(version_str)
   return nil
 end
 
+local VERSION_PATTERNS = {
+  { "dcm4che",      "dcm4che",     "dcm4che[%w-]*[%s/:-]+(%d+%.%d+%.%d+)" },
+  { "orthanc",      "orthanc",     "orthanc[%s/-]*v?(%d+%.%d+%.?%d*)" },
+  { "osirix",       "osirix",      "v(%d+%.%d+%.%d+)" },
+  { "horos",        "horos",       "v(%d+%.%d+%.%d+)" },
+  { "clearcanvas",  "clearcanvas", "clearcanvas[_-](%d+%.%d+%.?%d*)" },
+  { "fo-dicom",     "fo-dicom",    "fo%-dicom[%s_/:-]+(%d+%.%d+%.?%d*)" },
+  { "dicomobjects", "dcmobj",      "dcmobj[%s_/:-]*(%d+%.%d+[%.%d]*)" },
+}
+
 -- Pull a version number out of an Implementation Version Name (or a
--- version-bearing Implementation Class UID such as DCMTK or pynetdicom),
--- using the toolkit's own format where it is known. Returns nil when no
--- version number is found.
+-- version-bearing Implementation Class UID such as DCMTK or pynetdicom).
 local function extract_clean_version(version_str, vendor, impl_uid)
   local s = version_str and trim(version_str) or ""
   local u = impl_uid and trim(impl_uid) or ""
-  local v = vendor and vendor:lower()
+  local v = vendor and vendor:lower() or ""
   local low = s:lower()
 
   if v == "dcmtk" or low:find("dcmtk", 1, true)
       or low:find("offis", 1, true) then
-    -- DCMTK-3.6.9, or OFFIS_DCMTK_369 / OFFIS_DCMTK_3610 (3.6.10)
     local sem = low:match("dcmtk%D*(%d+%.%d+%.%d+)")
     if sem then return sem end
     local a, b, c = low:match("dcmtk%D*(%d)(%d)(%d+)")
     if a then return string.format("%s.%s.%s", a, b, c) end
-    -- DCMTK embeds its version in the Implementation Class UID:
-    -- 1.2.276.0.7230010.3.0.<major>.<minor>.<patch>
     local uid_ver = u:match("^1%.2%.276%.0%.7230010%.3%.0%.(%d+%.%d+%.%d+)$")
     if uid_ver then return uid_ver end
   end
 
   if v == "pynetdicom" or low:find("pynetdicom", 1, true) then
-    -- pynetdicom 3.x sends PYNETDICOM_304 in 0x55 (unambiguous only for
-    -- single-digit components), but embeds the dotted version at the tail of
-    -- its Implementation Class UID (1.2.826.0.1.3680043.9.3811.<ver>).
     local sem = low:match("pynetdicom[%s_/:-]+(%d+%.%d+%.?%d*)")
     if sem then return sem end
     local uid_ver = u:match(
@@ -2986,39 +2617,11 @@ local function extract_clean_version(version_str, vendor, impl_uid)
 
   if s == "" then return nil end
 
-  if (v and v:find("dcm4che", 1, true)) or low:find("dcm4che", 1, true) then
-    local sem = low:match("dcm4che[%w-]*[%s/:-]+(%d+%.%d+%.%d+)")
-    if sem then return sem end
-  end
-
-  if v == "orthanc" or low:find("orthanc", 1, true) then
-    local sem = low:match("orthanc[%s/-]*v?(%d+%.%d+%.?%d*)")
-    if sem then return sem end
-  end
-
-  if v == "osirix" or v == "horos" or low:find("osirix", 1, true)
-      or low:find("horos", 1, true) then
-    local sem = low:match("v(%d+%.%d+%.%d+)")
-    if sem then return sem end
-  end
-
-  if v == "clearcanvas" or low:find("clearcanvas", 1, true) then
-    local sem = low:match("clearcanvas[_-](%d+%.%d+%.?%d*)")
-    if sem then return sem end
-  end
-
-  -- fo-dicom sends "fo-dicom <Major>.<Minor>.<Build>"
-  -- (FO-DICOM.Core/DicomImplementation.cs).
-  if v == "fo-dicom" or low:find("fo-dicom", 1, true) then
-    local sem = low:match("fo%-dicom[%s_/:-]+(%d+%.%d+%.?%d*)")
-    if sem then return sem end
-  end
-
-  -- DicomObjects.COM sends "DCMOBJw.x.y.z"; DicomObjects.NET sends
-  -- "DicomObjects.NET" with no version.
-  if v == "dicomobjects" or low:find("dcmobj", 1, true) then
-    local sem = low:match("dcmobj[%s_/:-]*(%d+%.%d+[%.%d]*)")
-    if sem then return sem end
+  for _, vp in ipairs(VERSION_PATTERNS) do
+    if v:find(vp[1], 1, true) or low:find(vp[2], 1, true) then
+      local sem = low:match(vp[3])
+      if sem then return sem end
+    end
   end
 
   return s:match("(%d+%.%d+%.%d+)") or s:match("(%d+%.%d+)")
@@ -3069,46 +2672,6 @@ function resolve_vendor_info(impl_version, impl_uid)
       impl_version
 end
 
----
--- Returns true if an association failure error string over TLS is consistent
--- with a mutual TLS (client-certificate) rejection (including TLS 1.3
--- post-handshake certificate_required alerts) rather than a non-DICOM protocol
--- banner.
---
--- @param err Error string returned by associate_extended / do_associate
--- @return boolean
-function is_likely_mtls_error(err)
-  local s = tostring(err or "")
-  if s:find("unexpected response PDU", 1, true)
-      or s:find("PDU_TOO_LARGE", 1, true)
-      or s:find("TRUNCATED_PDU", 1, true) then
-    return false
-  end
-  return s:find("Failed to connect", 1, true) ~= nil
-    or s:find("Couldn't send ASSOCIATE request", 1, true) ~= nil
-    or s:find("CONNECTION_RESET", 1, true) ~= nil
-    or s:find("EOF", 1, true) ~= nil
-    or s:find("TIMEOUT", 1, true) ~= nil
-    or s:find("ERROR", 1, true) ~= nil
-end
-
----
--- Returns true if a port is explicitly expected to speak DICOM-over-TLS
--- (explicit dicom.tls arg, IANA port 2762, or service identified as
--- dicom/dicom-tls), preventing false mTLS diagnostics on non-DICOM HTTPS
--- services running on overlapping default DICOM ports.
---
--- @param port Nmap port table
--- @return boolean
-function is_expected_dicom_tls_port(port)
-  if stdnse.get_script_args("dicom.tls") ~= nil then return true end
-  local vname = port.version and port.version.name
-  if vname == "dicom-tls" or vname == "dicom" then return true end
-  if vname and vname ~= "" and vname ~= "unknown" then return false end
-  if tonumber(port.number) == 2762 then return true end
-  return port.service == "dicom-tls" or port.service == "dicom"
-end
-
 local unittest = require "unittest"
 if not unittest.testing() then
   return _ENV
@@ -3116,41 +2679,34 @@ end
 
 test_suite = unittest.TestSuite:new()
 
--- 1. PDU header encoding
+-- 1. PDU header encoding & boolean script-arg parser
 do
   local ok, hdr = pdu_header_encode(PDU_CODES.ASSOCIATE_REQUEST, 0x0102)
   test_suite:add_test(unittest.is_true(ok), "pdu_header_encode valid code")
   test_suite:add_test(
       unittest.equal(hdr, "\x01\x00\x00\x00\x01\x02"),
       "pdu_header_encode wire format")
-  local bad_ok = pdu_header_encode("invalid", 10)
   test_suite:add_test(
-      unittest.is_false(bad_ok), "pdu_header_encode rejects non-numeric")
+      unittest.is_false(pdu_header_encode("invalid", 10)),
+      "pdu_header_encode rejects non-numeric")
+  test_suite:add_test(
+      unittest.is_true(parse_bool_arg("true", false)), "parse_bool_arg true")
+  test_suite:add_test(
+      unittest.is_true(parse_bool_arg("1", false)), "parse_bool_arg 1")
+  test_suite:add_test(
+      unittest.is_false(parse_bool_arg("false", true)), "parse_bool_arg false")
+  test_suite:add_test(
+      unittest.is_false(parse_bool_arg("off", true)), "parse_bool_arg off")
+  test_suite:add_test(
+      unittest.is_true(parse_bool_arg(nil, true)), "parse_bool_arg nil")
 end
 
--- 2. Boolean script-arg parser
-test_suite:add_test(
-    unittest.is_true(parse_bool_arg("true", false)),
-    "parse_bool_arg true")
-test_suite:add_test(
-    unittest.is_true(parse_bool_arg("1", false)),
-    "parse_bool_arg 1")
-test_suite:add_test(
-    unittest.is_false(parse_bool_arg("false", true)),
-    "parse_bool_arg false")
-test_suite:add_test(
-    unittest.is_false(parse_bool_arg("off", true)),
-    "parse_bool_arg off")
-test_suite:add_test(
-    unittest.is_true(parse_bool_arg(nil, true)),
-    "parse_bool_arg nil default")
-
--- 3. Dataset encode/decode round-trip (Implicit LE, Explicit LE, Explicit BE)
+-- 2. Dataset encode/decode round-trip, non-mutation, and binary VR NUL-padding
 do
   local tags = {
+    { group = 0x0010, elem = 0x0020, vr = "LO", value = "PAT001" },
     { group = 0x0008, elem = 0x0052, vr = "CS", value = "STUDY" },
     { group = 0x0010, elem = 0x0010, vr = "PN", value = "DOE^JANE" },
-    { group = 0x0010, elem = 0x0020, vr = "LO", value = "PAT001" },
     { group = 0x0009, elem = 0x0010, vr = "LO", value = "ACME_CREATOR" },
     { group = 0x0009, elem = 0x1001, vr = "US", value = 512 },
   }
@@ -3160,6 +2716,9 @@ do
     TRANSFER_SYNTAX.EXPLICIT_BE,
   }) do
     local raw = encode_dataset(tags, ts)
+    test_suite:add_test(
+        unittest.equal(tags[1].group, 0x0010),
+        "encode_dataset preserves caller order")
     local parsed = parse_dataset(raw, ts)
     test_suite:add_test(
         unittest.equal(parsed["0008,0052"], "STUDY"), "round-trip 0008,0052")
@@ -3185,19 +2744,23 @@ do
           "private raw_len preserved")
     end
   end
+  local ow_raw = explicit_elem(0x7FE0, 0x0010, "OW", "\x01\x02\x03")
+  test_suite:add_test(
+      unittest.equal(ow_raw:byte(#ow_raw), 0x00),
+      "OW binary VR pads with NUL byte")
 end
 
--- 4. PS3.5 section 6.2.2 undefined-length UN sequence (Implicit-VR items)
+-- 3. PS3.5 section 6.2.2 undefined-length UN sequence (Implicit-VR items)
 do
   local item_body = implicit_elem(0x0010, 0x0010, "PN", "NESTED^NAME")
   local un_seq = string.pack("<I2I2c2I2I4", 0x0009, 0x1010, "UN", 0, 0xFFFFFFFF)
-    .. string.pack("<I2I2I4", 0xFFFE, 0xE000, 0xFFFFFFFF)
-    .. item_body
-    .. string.pack("<I2I2I4", 0xFFFE, 0xE00D, 0)
-    .. string.pack("<I2I2I4", 0xFFFE, 0xE0DD, 0)
+      .. string.pack("<I2I2I4", 0xFFFE, 0xE000, 0xFFFFFFFF)
+      .. item_body
+      .. string.pack("<I2I2I4", 0xFFFE, 0xE00D, 0)
+      .. string.pack("<I2I2I4", 0xFFFE, 0xE0DD, 0)
   local full_ds = explicit_elem(0x0008, 0x0060, "CS", "CT")
-    .. un_seq
-    .. explicit_elem(0x0010, 0x0020, "LO", "AFTER_UN_SEQ")
+      .. un_seq
+      .. explicit_elem(0x0010, 0x0020, "LO", "AFTER_UN_SEQ")
   local parsed = parse_dataset_explicit(full_ds, "<")
   test_suite:add_test(
       unittest.equal(parsed["0008,0060"], "CT"),
@@ -3207,7 +2770,7 @@ do
       "element after UN undefined-length seq")
 end
 
--- 5. Tag spec parser (semicolon/pipe/dot/dash separators, VR/value suffixes)
+-- 4. Tag spec parser
 do
   local p = parse_tag_spec("0009.0010:LO=GEMS_IDEN_01;0009-1001|00111010:SH")
   test_suite:add_test(unittest.equal(#p, 3), "parse_tag_spec count")
@@ -3218,21 +2781,13 @@ do
       unittest.equal(p[2].vr, "UN"), "parse_tag_spec default UN VR")
 end
 
--- 6. Vendor & OEM OID resolution + zero-regression check vs upstream 7.992
+-- 5. Vendor & OEM OID resolution + zero-regression check vs upstream 7.992
 do
   local _, vendor, ver, dev = resolve_vendor_info(
       "OFFIS_DCMTK_367", "1.2.840.113619.2.55.3")
   test_suite:add_test(unittest.equal(vendor, "DCMTK"), "resolve DCMTK")
   test_suite:add_test(unittest.equal(ver, "3.6.7"), "resolve DCMTK version")
   test_suite:add_test(unittest.equal(dev, "GE Healthcare"), "resolve GE OEM")
-
-  local _, _, _, canon = resolve_vendor_info(nil, "1.2.392.200036.9116.2.6.1")
-  test_suite:add_test(
-      unittest.equal(canon, "Canon Medical / Toshiba"), "resolve Canon OID")
-  local _, _, _, fuji = resolve_vendor_info(nil, "1.2.392.200036.9123.10.1")
-  test_suite:add_test(
-      unittest.equal(fuji, "Fujifilm Healthcare / Hitachi"),
-      "resolve Fujifilm/Hitachi OID")
 
   local upstream_uids = {
     "1.2.276.0.7230010.3.0.3.6.0",
@@ -3256,7 +2811,7 @@ do
     "1.2.124.113532.3500.8.1",
     "1.2.840.113564.3.5",
     "1.2.392.200036.9116.7.8.1.1",
-    "1.2.392.200036.9116.7.1.1",
+    "1.2.392.200036.9123.10.1",
     "1.2.392.200036.9999.1",
     "1.2.752.24.7.123",
     "1.2.826.0.1.3680043.2.228.1",
@@ -3269,91 +2824,128 @@ do
   end
 end
 
--- 7. Payload & polyglot signature detection (CVE-2019-11687 et al.)
+-- 6. Magic-only payload detection (private tags + EncapsulatedDocument)
 do
   local pe_blob = "MZ" .. string.rep("\x00", 58)
       .. string.pack("<I4", 0x80) .. string.rep("\x00", 0x80 - 64)
       .. "PE\0\0" .. string.rep("\x00", 60)
-  local sig, kind = detect_payload_signature(pe_blob, "OB")
+  local sig, kind = detect_payload_signature(pe_blob)
   test_suite:add_test(unittest.equal(kind, "magic"), "detect PE magic kind")
   test_suite:add_test(
-      unittest.is_true(sig and sig:find("CVE-2019-11687", 1, true) ~= nil),
-      "detect PE CVE-2019-11687")
-
-  local esig = detect_payload_signature("\x7fELF\x02\x01\x01\x00", "OB")
-  test_suite:add_test(unittest.equal(esig, "ELF executable"), "detect ELF")
-
-  local msig = detect_payload_signature("\xCF\xFA\xED\xFE\x07\x00", "OB")
+      unittest.equal(sig, "Embedded PE executable (MZ/PE)"),
+      "accurate PE wording without CVE-2019-11687 misattribution")
   test_suite:add_test(
-      unittest.equal(msig, "Mach-O executable"), "detect Mach-O")
-
-  local zsig = detect_payload_signature("PK\x03\x04\x14\x00", "UN")
+      unittest.equal(detect_payload_signature("\x7fELF\x02\x01\x01\x00"),
+          "ELF executable"), "detect ELF")
   test_suite:add_test(
-      unittest.equal(zsig, "ZIP/JAR archive"), "detect ZIP/JAR")
-
-  local psig = detect_payload_signature("%PDF-1.7\n", "OB")
-  test_suite:add_test(unittest.equal(psig, "PDF document"), "detect PDF")
-
-  local ssig = detect_payload_signature("#!/bin/sh\nid\n", "UN")
+      unittest.equal(detect_payload_signature("\xCF\xFA\xED\xFE\x07\x00"),
+          "Mach-O executable"), "detect Mach-O")
   test_suite:add_test(
-      unittest.equal(ssig, "script (shebang)"), "detect shebang")
+      unittest.equal(detect_payload_signature("PK\x03\x04\x14\x00"),
+          "ZIP/JAR archive"), "detect ZIP/JAR")
+  test_suite:add_test(
+      unittest.equal(detect_payload_signature("%PDF-1.7\n"),
+          "PDF document"), "detect PDF in private tag")
+  test_suite:add_test(
+      unittest.equal(detect_payload_signature("#!/bin/sh\nid\n"),
+          "script (shebang)"), "detect shebang")
 
-  local big_sig, big_kind = detect_payload_signature(
-      string.rep("\xAB", 4096), "OB")
+  -- Negative cases: large benign clinical blob, MZ ASCII, TIFF header
   test_suite:add_test(
-      unittest.equal(big_kind, "oversized"), "detect oversized OB")
+      unittest.is_nil(detect_payload_signature(string.rep("\xAB", 5120))),
+      "no false positive on 5KB benign binary private tag")
   test_suite:add_test(
-      unittest.is_true(big_sig ~= nil), "oversized signature non-nil")
-
-  -- Negative cases: benign ASCII starting with MZ, small binary, TIFF header
-  local benign_mz = "MZ_SCANNER_PROTOCOL_VERSION_1_0_"
-      .. string.rep("A", 48)
-  test_suite:add_test(
-      unittest.is_nil(detect_payload_signature(benign_mz, "LO")),
+      unittest.is_nil(detect_payload_signature(
+          "MZ_SCANNER_PROTOCOL_VERSION_1_0_" .. string.rep("A", 48))),
       "no false positive on MZ ASCII text")
   test_suite:add_test(
-      unittest.is_nil(detect_payload_signature("II*\x00\x08\x00", "OB")),
+      unittest.is_nil(detect_payload_signature("II*\x00\x08\x00")),
       "no false positive on TIFF header")
 
-  -- Part 10 polyglot preamble pointing past DICM to PE\0\0
-  local clean_p10 = string.rep("\x00", 128) .. "DICM"
-  test_suite:add_test(
-      unittest.is_nil(inspect_part10_preamble(clean_p10)),
-      "clean Part 10 preamble")
-  local poly_pre = "MZ" .. string.rep("\x00", 58)
-      .. string.pack("<I4", 0x90) .. string.rep("\x00", 64)
-  local poly_p10 = poly_pre .. "DICM" .. string.rep("\x00", 12) .. "PE\0\0"
-  local poly_sig = inspect_part10_preamble(poly_p10)
-  test_suite:add_test(
-      unittest.is_true(
-          poly_sig and poly_sig:find("CVE-2019-11687", 1, true) ~= nil),
-      "detect Part 10 PE polyglot")
-
-  -- Dataset parsing + extract_private_tags + inspect_dataset_payloads
+  -- Unified walker with skip_pixel_data + extract_payload_findings
   local evil_ds = explicit_elem(0x0008, 0x0060, "CS", "CT")
       .. explicit_elem(0x0009, 0x0010, "LO", "EVIL_VENDOR")
       .. explicit_elem(0x0009, 0x1010, "OB", pe_blob)
+      .. explicit_elem(0x0009, 0x1020, "OB", string.rep("\xAB", 5120))
       .. explicit_elem(0x7FE0, 0x0010, "OW", string.rep("\x00", 8192))
-  local parsed = parse_dataset(evil_ds, TRANSFER_SYNTAX.EXPLICIT_LE)
-  local priv = extract_private_tags(parsed)
+  local parsed = parse_dataset(evil_ds, TRANSFER_SYNTAX.EXPLICIT_LE,
+      { skip_pixel_data = true })
   test_suite:add_test(
-      unittest.equal(#priv, 2), "extract_private_tags with PE blob")
+      unittest.is_nil(parsed["7FE0,0010"]),
+      "skip_pixel_data skips 7FE0,0010")
+  local findings = extract_payload_findings(parsed)
   test_suite:add_test(
-      unittest.equal(priv[2] and priv[2].raw_len, #pe_blob),
-      "raw_len matches full PE blob before truncation")
-  test_suite:add_test(
-      unittest.equal(priv[2] and priv[2].sig_kind, "magic"),
-      "extract_private_tags attaches PE signature")
-  local findings = inspect_dataset_payloads(
-      evil_ds, TRANSFER_SYNTAX.EXPLICIT_LE)
-  test_suite:add_test(
-      unittest.equal(#findings, 1), "inspect_dataset_payloads count")
+      unittest.equal(#findings, 1),
+      "magic-only findings ignores 5KB benign private blob")
   test_suite:add_test(
       unittest.equal(findings[1] and findings[1].tag, "0009,1010"),
-      "inspect_dataset_payloads tag")
+      "extract_payload_findings tag")
   test_suite:add_test(
       unittest.equal(findings[1] and findings[1].creator, "EVIL_VENDOR"),
-      "inspect_dataset_payloads creator")
+      "extract_payload_findings creator")
+
+  -- EncapsulatedDocument (0042,0011): valid PDF/CDA/STL clean; PE/junk flagged
+  local pdf_ds = explicit_elem(0x0042, 0x0011, "OB", "%PDF-1.7\n%%EOF\n")
+  test_suite:add_test(
+      unittest.equal(#extract_payload_findings(
+          parse_dataset(pdf_ds, TRANSFER_SYNTAX.EXPLICIT_LE)), 0),
+      "EncapsulatedDocument valid PDF clean")
+  local cda_ds = explicit_elem(0x0042, 0x0011, "OB",
+      "<?xml version=\"1.0\"?><ClinicalDocument/>")
+  test_suite:add_test(
+      unittest.equal(#extract_payload_findings(
+          parse_dataset(cda_ds, TRANSFER_SYNTAX.EXPLICIT_LE)), 0),
+      "EncapsulatedDocument valid CDA clean")
+  local stl_bin = string.rep("\x00", 80) .. string.pack("<I4", 1)
+      .. string.rep("\x00", 50)
+  local stl_ds = explicit_elem(0x0042, 0x0011, "OB", stl_bin)
+  test_suite:add_test(
+      unittest.equal(#extract_payload_findings(
+          parse_dataset(stl_ds, TRANSFER_SYNTAX.EXPLICIT_LE)), 0),
+      "EncapsulatedDocument valid binary STL clean")
+  local bad_encap = explicit_elem(0x0042, 0x0011, "OB", pe_blob)
+  local ef = extract_payload_findings(
+      parse_dataset(bad_encap, TRANSFER_SYNTAX.EXPLICIT_LE))
+  test_suite:add_test(
+      unittest.equal(#ef, 1), "EncapsulatedDocument PE flagged")
+  test_suite:add_test(
+      unittest.equal(ef[1] and ef[1].creator, "EncapsulatedDocument"),
+      "EncapsulatedDocument label")
+  local junk_encap = explicit_elem(0x0042, 0x0011, "OB", "\xDE\xAD\xBE\xEF")
+  local jf = extract_payload_findings(
+      parse_dataset(junk_encap, TRANSFER_SYNTAX.EXPLICIT_LE))
+  test_suite:add_test(
+      unittest.equal(jf[1] and jf[1].sig_kind, "unexpected"),
+      "EncapsulatedDocument unexpected non-PDF/CDA/STL flagged")
+end
+
+-- 7. tls_enabled() port 2762 / dicom-tls detection & reentrant with_host_lock
+do
+  test_suite:add_test(
+      unittest.is_true(tls_enabled({ number = 2762 })),
+      "tls_enabled port 2762 without -sV")
+  test_suite:add_test(
+      unittest.is_true(tls_enabled({ number = 9999, service = "dicom-tls" })),
+      "tls_enabled dicom-tls service without -sV")
+  test_suite:add_test(
+      unittest.is_false(tls_enabled({
+        number = 2762, version = { name = "dicom" },
+      })),
+      "tls_enabled respects -sV plaintext override on 2762")
+  test_suite:add_test(
+      unittest.is_false(tls_enabled({ number = 11112, service = "dicom" })),
+      "tls_enabled plaintext default on 11112")
+  test_suite:add_test(
+      unittest.is_true(tls_enabled({
+        number = 11112, version = { service_tunnel = "ssl" },
+      })),
+      "tls_enabled -sV SSL tunnel")
+
+  local nested = with_host_lock("127.0.0.1", function()
+    return with_host_lock("127.0.0.1", function() return 42 end)
+  end)
+  test_suite:add_test(
+      unittest.equal(nested, 42), "with_host_lock is reentrant")
 end
 
 return _ENV

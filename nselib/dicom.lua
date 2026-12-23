@@ -366,7 +366,7 @@ function mk_user_info(max_pdu, roles)
   -- compatibility.
   if roles then
     for _, r in ipairs(roles) do
-      inner = inner .. mk_role_item(r.uid, r.scu ~= false, r.scp == true)
+      inner = inner .. mk_role_item(r.uid, r.scu ~= false, r.scp)
     end
   end
   inner = inner
@@ -981,7 +981,7 @@ local function walk_dataset(ds_bytes, implicit, endian, opts)
   local e = (not implicit and endian == ">") and ">" or "<"
   local i2_fmt = e .. "I2"
   local i4_fmt = e .. "I4"
-  local skip_px = opts and opts.skip_pixel_data == true
+  local skip_px = opts and opts.skip_pixel_data
   local elements = {}
   local meta = {}
   local pos = 1
@@ -2013,7 +2013,7 @@ end
 -- on accept; always closes or aborts on failure.
 local function associate_raw(host, port, called_ae, calling_ae, sop_classes,
     max_pdu, timeout_ms, transfer_uids, roles, tls)
-  local explicit_tls = (tls == true)
+  local explicit_tls = tls
   if tls == nil then tls = tls_enabled(port) end
   local tms = math.max(100, math.floor(tonumber(timeout_ms)
       or DEFAULT_TIMEOUT_MS))

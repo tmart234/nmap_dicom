@@ -104,7 +104,6 @@ author = {
 }
 license = "Same as Nmap--See https://nmap.org/book/man-legal.html"
 categories = {"discovery", "safe"}
-dependencies = {"dicom-brute"}
 
 local dicom     = require "dicom"
 local lfs       = require "lfs"
@@ -1155,7 +1154,8 @@ action = function(host, port)
           srline = srline .. " - " .. series.description
         end
         if series.num_images > 0 then
-          srline = srline .. string.format(" (%d images)", series.num_images)
+          srline = srline .. string.format(" (%d image%s)",
+              series.num_images, series.num_images == 1 and "" or "s")
         end
         if series.uid ~= "" then srline = srline .. " " .. series.uid end
         lines[#lines + 1] = srline

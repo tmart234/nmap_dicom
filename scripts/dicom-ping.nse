@@ -49,7 +49,7 @@ author = {
 }
 license = "Same as Nmap--See https://nmap.org/book/man-legal.html"
 categories = {"discovery", "default", "safe", "auth"}
-dependencies = {"dicom-brute", "dicom-info"}
+dependencies = {"dicom-info"}
 
 local dicom     = require "dicom"
 local nmap      = require "nmap"
@@ -71,9 +71,11 @@ portrule = shortport.port_or_service(
 action = function(host, port)
   local out = stdnse.output_table()
   local called_aet = stdnse.get_script_args("dicom.called_aet")
+  local cache_aet = called_aet
+      or stdnse.get_script_args("dicom-info.called_ae")
   local is_tls = dicom.tls_enabled(port)
 
-  local cached = dicom.get_cached_assoc(host, port, called_aet)
+  local cached = dicom.get_cached_assoc(host, port, cache_aet)
   local ok, err, _, info
   if cached then
     ok, err, info = cached.ok, cached.err, cached.info
@@ -81,6 +83,7 @@ action = function(host, port)
     ok, err, _, info = dicom.associate_extended(
         host, port, nil, called_aet, { VERIFICATION_PC })
   end
+  local used_aet = cached and cached.called_aet or called_aet
 
   if not ok then
     stdnse.debug1("dicom-ping: association failed: %s",
@@ -96,11 +99,11 @@ action = function(host, port)
       if err.source == 3 then
         out.config = string.format("Association rejected: SCP busy (%s)",
             err.reason_text or "?")
-      elseif not called_aet or called_aet == "ANY-SCP" then
+      elseif not used_aet or used_aet == "ANY-SCP" then
         out.config = "Called AET check enabled"
       else
         out.config = string.format("Association Rejected (Tried AET: %s)",
-            called_aet)
+            used_aet)
       end
       return out
     end
@@ -123,10 +126,10 @@ action = function(host, port)
   end
 
   out.dicom = "DICOM Service Provider discovered!"
-  if not called_aet or called_aet == "ANY-SCP" then
+  if not used_aet or used_aet == "ANY-SCP" then
     out.config = "Any AET is accepted (Insecure)"
   else
-    out.config = string.format("Called AET accepted (used: %s)", called_aet)
+    out.config = string.format("Called AET accepted (used: %s)", used_aet)
   end
 
   -- When dicom-info already populated fingerprinting and port.version, keep

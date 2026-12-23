@@ -12,14 +12,13 @@ deduplicated transport/access security summary.
 
 The <code>dicom-info.probe</code> argument selects probe depth:
 * <code>basic</code>: Verification SOP class only (minimal fingerprint).
-* <code>standard</code> (default): 36 core SOP classes plus 8 common
-  single-syntax codec probes.
-* <code>full</code>: 81 SOP classes plus 16 codec probes.
+* <code>standard</code> (default): 36 core SOP classes + 8 codec probes.
+* <code>full</code>: 81 SOP classes + 16 codec probes.
 
 Use <code>-v</code> for full SOP class and transfer syntax lists, raw
-UIDs, probe details, and TLS certificate metadata; use <code>-d</code>
-for rejected SOP classes. To discover valid AE titles when an allowlist
-rejects the association, run <code>dicom-brute</code> first.
+UIDs, and probe details; use <code>-d</code> for rejected SOP classes.
+To discover valid AE titles when an allowlist rejects the association,
+run <code>dicom-brute</code> first.
 ]]
 
 ---
@@ -31,7 +30,7 @@ rejects the association, run <code>dicom-brute</code> first.
 -- nmap -p 11112 --script dicom-info \
 --   --script-args dicom.called_aet=ORTHANC <target>
 -- @usage
--- nmap -p 2762 --script dicom-info --script-args dicom.tls=true <target>
+-- nmap -p 2762 --script dicom-info <target>
 --
 -- @args dicom-info.probe      Probe depth: "basic", "standard" (default),
 --                             or "full".
@@ -43,11 +42,6 @@ rejects the association, run <code>dicom-brute</code> first.
 --                             or "5000ms" (default: 3s).
 -- @args dicom-info.max_pdu    Maximum PDU length proposed in A-ASSOCIATE-RQ
 --                             (default: 16384).
--- @args dicom.called_aet      Suite-wide Called AE Title (default: ANY-SCP).
--- @args dicom.calling_aet     Suite-wide Calling AE Title (default: ECHOSCU).
--- @args dicom.tls             Force DICOM-over-TLS ("true"/"false").
---                             Auto-detected from -sV, port 2762, or a TLS
---                             alert response when omitted.
 --
 -- @output
 -- PORT      STATE SERVICE
@@ -60,7 +54,8 @@ rejects the association, run <code>dicom-brute</code> first.
 -- |     Storage: C-STORE (25 SOP classes)
 -- |     Query/Retrieve: C-FIND, C-GET, C-MOVE (Patient Root, Study Root)
 -- |   Accepted SOP Classes: 32 of 36 (use -v to list all)
--- |   Transfer Syntaxes: 8 accepted (Explicit/Implicit VR LE, Deflate, JPEG, JPEG 2000, RLE)
+-- |   Transfer Syntaxes: 8 accepted (Explicit/Implicit VR LE, Deflate, JPEG,
+-- |     JPEG 2000, RLE)
 -- |   Security:
 -- |     Plaintext transport (no TLS)
 -- |     No called-AET restriction (ANY-SCP accepted)
@@ -72,10 +67,17 @@ rejects the association, run <code>dicom-brute</code> first.
 -- <table key="Services">
 --   <elem key="Verification">C-ECHO</elem>
 --   <elem key="Storage">C-STORE (25 SOP classes)</elem>
---   <elem key="Query/Retrieve">C-FIND, C-GET, C-MOVE (Patient Root, Study Root)</elem>
+--   <elem key="Query/Retrieve">C-FIND, C-GET, C-MOVE (Patient Root,
+--     Study Root)</elem>
 -- </table>
--- <elem key="Accepted SOP Classes">32 of 36 (use -v to list all)</elem>
--- <elem key="Transfer Syntaxes">8 accepted (Explicit/Implicit VR LE, Deflate, JPEG, JPEG 2000, RLE)</elem>
+-- <table key="Accepted SOP Classes">
+--   <elem>Verification - Explicit VR Little Endian</elem>
+--   <elem>CT Image Storage - Explicit VR Little Endian</elem>
+-- </table>
+-- <table key="Transfer Syntaxes">
+--   <elem>Explicit VR Little Endian</elem>
+--   <elem>Implicit VR Little Endian</elem>
+-- </table>
 -- <table key="Security">
 --   <elem>Plaintext transport (no TLS)</elem>
 --   <elem>No called-AET restriction (ANY-SCP accepted)</elem>
@@ -135,7 +137,6 @@ local TS_STORAGE = {
 
 local TS_CMD = { TS.EXPLICIT_LE, TS.IMPLICIT_LE }
 
--- Compact names and family labels for default Transfer Syntaxes summary.
 local TS_SHORT_NAMES = {
   [TS.IMPLICIT_LE]         = "Implicit VR LE",
   [TS.EXPLICIT_LE]         = "Explicit VR LE",
@@ -176,182 +177,128 @@ local TS_FAMILY_ORDER = {
   "Explicit VR BE", "Deflate", "JPEG", "JPEG-LS", "JPEG 2000", "HTJ2K", "RLE",
 }
 
--- Curated SOP class catalogue (36 core + 45 extended = 81 total).
-local CATALOGUE = {
-  -- Verification
-  {name = "Verification", uid = "1.2.840.10008.1.1",
-   kind = "cmd", depth = "core"},
+-- Curated SOP class catalogue: { uid_suffix, name, is_storage, is_ext }.
+-- UIDs without a leading "1." expand under "1.2.840.10008.5.1.4.1.1.".
+local STORAGE_UID_PREFIX = "1.2.840.10008.5.1.4.1.1."
+local CATALOGUE_RAW = {
+  -- Verification (core)
+  {"1.2.840.10008.1.1", "Verification", false, false},
 
   -- Storage (core)
-  {name = "CT Image Storage", uid = "1.2.840.10008.5.1.4.1.1.2",
-   kind = "storage", depth = "core"},
-  {name = "Enhanced CT Image Storage", uid = "1.2.840.10008.5.1.4.1.1.2.1",
-   kind = "storage", depth = "core"},
-  {name = "MR Image Storage", uid = "1.2.840.10008.5.1.4.1.1.4",
-   kind = "storage", depth = "core"},
-  {name = "Enhanced MR Image Storage", uid = "1.2.840.10008.5.1.4.1.1.4.1",
-   kind = "storage", depth = "core"},
-  {name = "Ultrasound Image Storage", uid = "1.2.840.10008.5.1.4.1.1.6.1",
-   kind = "storage", depth = "core"},
-  {name = "Ultrasound Multi-frame Image Storage",
-   uid = "1.2.840.10008.5.1.4.1.1.3.1", kind = "storage", depth = "core"},
-  {name = "Computed Radiography Image Storage",
-   uid = "1.2.840.10008.5.1.4.1.1.1", kind = "storage", depth = "core"},
-  {name = "Digital X-Ray Image Storage - For Presentation",
-   uid = "1.2.840.10008.5.1.4.1.1.1.1", kind = "storage", depth = "core"},
-  {name = "Digital X-Ray Image Storage - For Processing",
-   uid = "1.2.840.10008.5.1.4.1.1.1.1.1", kind = "storage", depth = "core"},
-  {name = "Digital Mammography X-Ray Image Storage - For Presentation",
-   uid = "1.2.840.10008.5.1.4.1.1.1.2", kind = "storage", depth = "core"},
-  {name = "Digital Mammography X-Ray Image Storage - For Processing",
-   uid = "1.2.840.10008.5.1.4.1.1.1.2.1", kind = "storage", depth = "core"},
-  {name = "X-Ray Angiographic Image Storage",
-   uid = "1.2.840.10008.5.1.4.1.1.12.1", kind = "storage", depth = "core"},
-  {name = "Enhanced X-Ray Angiographic Image Storage",
-   uid = "1.2.840.10008.5.1.4.1.1.12.1.1", kind = "storage", depth = "core"},
-  {name = "X-Ray Radiofluoroscopic Image Storage",
-   uid = "1.2.840.10008.5.1.4.1.1.12.2", kind = "storage", depth = "core"},
-  {name = "Enhanced X-Ray Radiofluoroscopic Image Storage",
-   uid = "1.2.840.10008.5.1.4.1.1.12.2.1", kind = "storage", depth = "core"},
-  {name = "Nuclear Medicine Image Storage",
-   uid = "1.2.840.10008.5.1.4.1.1.20", kind = "storage", depth = "core"},
-  {name = "Positron Emission Tomography Image Storage",
-   uid = "1.2.840.10008.5.1.4.1.1.128", kind = "storage", depth = "core"},
-  {name = "Enhanced PET Image Storage",
-   uid = "1.2.840.10008.5.1.4.1.1.130", kind = "storage", depth = "core"},
-  {name = "VL Endoscopic Image Storage",
-   uid = "1.2.840.10008.5.1.4.1.1.77.1.1", kind = "storage", depth = "core"},
-  {name = "Video Endoscopic Image Storage",
-   uid = "1.2.840.10008.5.1.4.1.1.77.1.1.1", kind = "storage", depth = "core"},
-  {name = "Secondary Capture Image Storage",
-   uid = "1.2.840.10008.5.1.4.1.1.7", kind = "storage", depth = "core"},
-  {name = "Encapsulated PDF Storage",
-   uid = "1.2.840.10008.5.1.4.1.1.104.1", kind = "storage", depth = "core"},
-  {name = "Basic Text SR Storage",
-   uid = "1.2.840.10008.5.1.4.1.1.88.11", kind = "storage", depth = "core"},
-  {name = "Comprehensive SR Storage",
-   uid = "1.2.840.10008.5.1.4.1.1.88.33", kind = "storage", depth = "core"},
-  {name = "Grayscale Softcopy Presentation State Storage",
-   uid = "1.2.840.10008.5.1.4.1.1.11.1", kind = "storage", depth = "core"},
+  {"2",        "CT Image Storage", true, false},
+  {"2.1",      "Enhanced CT Image Storage", true, false},
+  {"4",        "MR Image Storage", true, false},
+  {"4.1",      "Enhanced MR Image Storage", true, false},
+  {"6.1",      "Ultrasound Image Storage", true, false},
+  {"3.1",      "Ultrasound Multi-frame Image Storage", true, false},
+  {"1",        "Computed Radiography Image Storage", true, false},
+  {"1.1",      "Digital X-Ray Image Storage - For Presentation", true, false},
+  {"1.1.1",    "Digital X-Ray Image Storage - For Processing", true, false},
+  {"1.2",      "Digital Mammography X-Ray Image Storage - For Presentation",
+               true, false},
+  {"1.2.1",    "Digital Mammography X-Ray Image Storage - For Processing",
+               true, false},
+  {"12.1",     "X-Ray Angiographic Image Storage", true, false},
+  {"12.1.1",   "Enhanced X-Ray Angiographic Image Storage", true, false},
+  {"12.2",     "X-Ray Radiofluoroscopic Image Storage", true, false},
+  {"12.2.1",   "Enhanced X-Ray Radiofluoroscopic Image Storage", true, false},
+  {"20",       "Nuclear Medicine Image Storage", true, false},
+  {"128",      "Positron Emission Tomography Image Storage", true, false},
+  {"130",      "Enhanced PET Image Storage", true, false},
+  {"77.1.1",   "VL Endoscopic Image Storage", true, false},
+  {"77.1.1.1", "Video Endoscopic Image Storage", true, false},
+  {"7",        "Secondary Capture Image Storage", true, false},
+  {"104.1",    "Encapsulated PDF Storage", true, false},
+  {"88.11",    "Basic Text SR Storage", true, false},
+  {"88.33",    "Comprehensive SR Storage", true, false},
+  {"11.1",     "Grayscale Softcopy Presentation State Storage", true, false},
 
   -- Storage (extended, full probe only)
-  {name = "Enhanced US Volume Storage",
-   uid = "1.2.840.10008.5.1.4.1.1.6.2", kind = "storage", depth = "ext"},
-  {name = "Ultrasound Image Storage (Retired)",
-   uid = "1.2.840.10008.5.1.4.1.1.6", kind = "storage", depth = "ext"},
-  {name = "Ultrasound Multi-frame Image Storage (Retired)",
-   uid = "1.2.840.10008.5.1.4.1.1.3", kind = "storage", depth = "ext"},
-  {name = "Digital Intra-Oral X-Ray Image Storage - For Presentation",
-   uid = "1.2.840.10008.5.1.4.1.1.1.3", kind = "storage", depth = "ext"},
-  {name = "Breast Tomosynthesis Image Storage",
-   uid = "1.2.840.10008.5.1.4.1.1.13.1.3", kind = "storage", depth = "ext"},
-  {name = "X-Ray 3D Angiographic Image Storage",
-   uid = "1.2.840.10008.5.1.4.1.1.13.1.1", kind = "storage", depth = "ext"},
-  {name = "X-Ray 3D Craniofacial Image Storage",
-   uid = "1.2.840.10008.5.1.4.1.1.13.1.2", kind = "storage", depth = "ext"},
-  {name = "Legacy Converted Enhanced PET Image Storage",
-   uid = "1.2.840.10008.5.1.4.1.1.128.1", kind = "storage", depth = "ext"},
-  {name = "Multi-frame Single Bit SC Image Storage",
-   uid = "1.2.840.10008.5.1.4.1.1.7.1", kind = "storage", depth = "ext"},
-  {name = "Multi-frame Grayscale Byte SC Image Storage",
-   uid = "1.2.840.10008.5.1.4.1.1.7.2", kind = "storage", depth = "ext"},
-  {name = "Multi-frame Grayscale Word SC Image Storage",
-   uid = "1.2.840.10008.5.1.4.1.1.7.3", kind = "storage", depth = "ext"},
-  {name = "Multi-frame True Color SC Image Storage",
-   uid = "1.2.840.10008.5.1.4.1.1.7.4", kind = "storage", depth = "ext"},
-  {name = "Enhanced SR Storage",
-   uid = "1.2.840.10008.5.1.4.1.1.88.22", kind = "storage", depth = "ext"},
-  {name = "Comprehensive 3D SR Storage",
-   uid = "1.2.840.10008.5.1.4.1.1.88.34", kind = "storage", depth = "ext"},
-  {name = "Key Object Selection Document Storage",
-   uid = "1.2.840.10008.5.1.4.1.1.88.59", kind = "storage", depth = "ext"},
-  {name = "Color Softcopy Presentation State Storage",
-   uid = "1.2.840.10008.5.1.4.1.1.11.2", kind = "storage", depth = "ext"},
-  {name = "Spatial Registration Storage",
-   uid = "1.2.840.10008.5.1.4.1.1.66.1", kind = "storage", depth = "ext"},
-  {name = "Segmentation Storage",
-   uid = "1.2.840.10008.5.1.4.1.1.66.4", kind = "storage", depth = "ext"},
-  {name = "Surface Segmentation Storage",
-   uid = "1.2.840.10008.5.1.4.1.1.66.5", kind = "storage", depth = "ext"},
-  {name = "Parametric Map Storage",
-   uid = "1.2.840.10008.5.1.4.1.1.30", kind = "storage", depth = "ext"},
-  {name = "Raw Data Storage",
-   uid = "1.2.840.10008.5.1.4.1.1.66", kind = "storage", depth = "ext"},
-  {name = "VL Microscopic Image Storage",
-   uid = "1.2.840.10008.5.1.4.1.1.77.1.2", kind = "storage", depth = "ext"},
-  {name = "VL Photographic Image Storage",
-   uid = "1.2.840.10008.5.1.4.1.1.77.1.4", kind = "storage", depth = "ext"},
-  {name = "VL Whole Slide Microscopy Image Storage",
-   uid = "1.2.840.10008.5.1.4.1.1.77.1.6", kind = "storage", depth = "ext"},
-  {name = "Ophthalmic Photography 8 Bit Image Storage",
-   uid = "1.2.840.10008.5.1.4.1.1.77.1.5.1", kind = "storage", depth = "ext"},
-  {name = "Ophthalmic Photography 16 Bit Image Storage",
-   uid = "1.2.840.10008.5.1.4.1.1.77.1.5.2", kind = "storage", depth = "ext"},
-  {name = "Ophthalmic Tomography Image Storage",
-   uid = "1.2.840.10008.5.1.4.1.1.77.1.5.4", kind = "storage", depth = "ext"},
-  {name = "12-lead ECG Waveform Storage",
-   uid = "1.2.840.10008.5.1.4.1.1.9.1.1", kind = "storage", depth = "ext"},
-  {name = "General ECG Waveform Storage",
-   uid = "1.2.840.10008.5.1.4.1.1.9.1.2", kind = "storage", depth = "ext"},
-  {name = "Ambulatory ECG Waveform Storage",
-   uid = "1.2.840.10008.5.1.4.1.1.9.1.3", kind = "storage", depth = "ext"},
-  {name = "Hemodynamic Waveform Storage",
-   uid = "1.2.840.10008.5.1.4.1.1.9.2.1", kind = "storage", depth = "ext"},
-  {name = "RT Image Storage",
-   uid = "1.2.840.10008.5.1.4.1.1.481.1", kind = "storage", depth = "ext"},
-  {name = "RT Dose Storage",
-   uid = "1.2.840.10008.5.1.4.1.1.481.2", kind = "storage", depth = "ext"},
-  {name = "RT Structure Set Storage",
-   uid = "1.2.840.10008.5.1.4.1.1.481.3", kind = "storage", depth = "ext"},
-  {name = "RT Plan Storage",
-   uid = "1.2.840.10008.5.1.4.1.1.481.5", kind = "storage", depth = "ext"},
-  {name = "RT Ion Plan Storage",
-   uid = "1.2.840.10008.5.1.4.1.1.481.8", kind = "storage", depth = "ext"},
-  {name = "Encapsulated CDA Storage",
-   uid = "1.2.840.10008.5.1.4.1.1.104.2", kind = "storage", depth = "ext"},
-  {name = "Encapsulated STL Storage",
-   uid = "1.2.840.10008.5.1.4.1.1.104.3", kind = "storage", depth = "ext"},
-  {name = "Surface Scan Mesh Storage",
-   uid = "1.2.840.10008.5.1.4.1.1.68.1", kind = "storage", depth = "ext"},
+  {"6.2",      "Enhanced US Volume Storage", true, true},
+  {"6",        "Ultrasound Image Storage (Retired)", true, true},
+  {"3",        "Ultrasound Multi-frame Image Storage (Retired)", true, true},
+  {"1.3",      "Digital Intra-Oral X-Ray Image Storage - For Presentation",
+               true, true},
+  {"13.1.3",   "Breast Tomosynthesis Image Storage", true, true},
+  {"13.1.1",   "X-Ray 3D Angiographic Image Storage", true, true},
+  {"13.1.2",   "X-Ray 3D Craniofacial Image Storage", true, true},
+  {"128.1",    "Legacy Converted Enhanced PET Image Storage", true, true},
+  {"7.1",      "Multi-frame Single Bit SC Image Storage", true, true},
+  {"7.2",      "Multi-frame Grayscale Byte SC Image Storage", true, true},
+  {"7.3",      "Multi-frame Grayscale Word SC Image Storage", true, true},
+  {"7.4",      "Multi-frame True Color SC Image Storage", true, true},
+  {"88.22",    "Enhanced SR Storage", true, true},
+  {"88.34",    "Comprehensive 3D SR Storage", true, true},
+  {"88.59",    "Key Object Selection Document Storage", true, true},
+  {"11.2",     "Color Softcopy Presentation State Storage", true, true},
+  {"66.1",     "Spatial Registration Storage", true, true},
+  {"66.4",     "Segmentation Storage", true, true},
+  {"66.5",     "Surface Segmentation Storage", true, true},
+  {"30",       "Parametric Map Storage", true, true},
+  {"66",       "Raw Data Storage", true, true},
+  {"77.1.2",   "VL Microscopic Image Storage", true, true},
+  {"77.1.4",   "VL Photographic Image Storage", true, true},
+  {"77.1.6",   "VL Whole Slide Microscopy Image Storage", true, true},
+  {"77.1.5.1", "Ophthalmic Photography 8 Bit Image Storage", true, true},
+  {"77.1.5.2", "Ophthalmic Photography 16 Bit Image Storage", true, true},
+  {"77.1.5.4", "Ophthalmic Tomography Image Storage", true, true},
+  {"9.1.1",    "12-lead ECG Waveform Storage", true, true},
+  {"9.1.2",    "General ECG Waveform Storage", true, true},
+  {"9.1.3",    "Ambulatory ECG Waveform Storage", true, true},
+  {"9.2.1",    "Hemodynamic Waveform Storage", true, true},
+  {"481.1",    "RT Image Storage", true, true},
+  {"481.2",    "RT Dose Storage", true, true},
+  {"481.3",    "RT Structure Set Storage", true, true},
+  {"481.5",    "RT Plan Storage", true, true},
+  {"481.8",    "RT Ion Plan Storage", true, true},
+  {"104.2",    "Encapsulated CDA Storage", true, true},
+  {"104.3",    "Encapsulated STL Storage", true, true},
+  {"68.1",     "Surface Scan Mesh Storage", true, true},
 
   -- Worklist and Query/Retrieve
-  {name = "Modality Worklist Information Model - FIND",
-   uid = "1.2.840.10008.5.1.4.31", kind = "cmd", depth = "core"},
-  {name = "Patient Root Query/Retrieve - FIND",
-   uid = "1.2.840.10008.5.1.4.1.2.1.1", kind = "cmd", depth = "core"},
-  {name = "Patient Root Query/Retrieve - MOVE",
-   uid = "1.2.840.10008.5.1.4.1.2.1.2", kind = "cmd", depth = "core"},
-  {name = "Patient Root Query/Retrieve - GET",
-   uid = "1.2.840.10008.5.1.4.1.2.1.3", kind = "cmd", depth = "core"},
-  {name = "Study Root Query/Retrieve - FIND",
-   uid = "1.2.840.10008.5.1.4.1.2.2.1", kind = "cmd", depth = "core"},
-  {name = "Study Root Query/Retrieve - MOVE",
-   uid = "1.2.840.10008.5.1.4.1.2.2.2", kind = "cmd", depth = "core"},
-  {name = "Study Root Query/Retrieve - GET",
-   uid = "1.2.840.10008.5.1.4.1.2.2.3", kind = "cmd", depth = "core"},
-  {name = "Patient/Study Only Query/Retrieve - FIND (Retired)",
-   uid = "1.2.840.10008.5.1.4.1.2.3.1", kind = "cmd", depth = "ext"},
-  {name = "Patient/Study Only Query/Retrieve - MOVE (Retired)",
-   uid = "1.2.840.10008.5.1.4.1.2.3.2", kind = "cmd", depth = "ext"},
+  {"1.2.840.10008.5.1.4.31",      "Modality Worklist Information Model - FIND",
+                                  false, false},
+  {"1.2.840.10008.5.1.4.1.2.1.1", "Patient Root Query/Retrieve - FIND",
+                                  false, false},
+  {"1.2.840.10008.5.1.4.1.2.1.2", "Patient Root Query/Retrieve - MOVE",
+                                  false, false},
+  {"1.2.840.10008.5.1.4.1.2.1.3", "Patient Root Query/Retrieve - GET",
+                                  false, false},
+  {"1.2.840.10008.5.1.4.1.2.2.1", "Study Root Query/Retrieve - FIND",
+                                  false, false},
+  {"1.2.840.10008.5.1.4.1.2.2.2", "Study Root Query/Retrieve - MOVE",
+                                  false, false},
+  {"1.2.840.10008.5.1.4.1.2.2.3", "Study Root Query/Retrieve - GET",
+                                  false, false},
+  {"1.2.840.10008.5.1.4.1.2.3.1",
+   "Patient/Study Only Query/Retrieve - FIND (Retired)", false, true},
+  {"1.2.840.10008.5.1.4.1.2.3.2",
+   "Patient/Study Only Query/Retrieve - MOVE (Retired)", false, true},
 
-  -- Workflow
-  {name = "Storage Commitment Push Model",
-   uid = "1.2.840.10008.1.20.1", kind = "cmd", depth = "core"},
-  {name = "Modality Performed Procedure Step",
-   uid = "1.2.840.10008.3.1.2.3.3", kind = "cmd", depth = "core"},
-  {name = "Unified Procedure Step - Push",
-   uid = "1.2.840.10008.5.1.4.34.6.1", kind = "cmd", depth = "ext"},
-  {name = "Unified Procedure Step - Watch",
-   uid = "1.2.840.10008.5.1.4.34.6.2", kind = "cmd", depth = "ext"},
-  {name = "Unified Procedure Step - Pull",
-   uid = "1.2.840.10008.5.1.4.34.6.3", kind = "cmd", depth = "ext"},
-
-  -- Print
-  {name = "Basic Grayscale Print Management Meta",
-   uid = "1.2.840.10008.5.1.1.9", kind = "cmd", depth = "core"},
-  {name = "Basic Color Print Management Meta",
-   uid = "1.2.840.10008.5.1.1.18", kind = "cmd", depth = "ext"},
+  -- Workflow and Print
+  {"1.2.840.10008.1.20.1",       "Storage Commitment Push Model", false, false},
+  {"1.2.840.10008.3.1.2.3.3",    "Modality Performed Procedure Step",
+                                 false, false},
+  {"1.2.840.10008.5.1.4.34.6.1", "Unified Procedure Step - Push", false, true},
+  {"1.2.840.10008.5.1.4.34.6.2", "Unified Procedure Step - Watch", false, true},
+  {"1.2.840.10008.5.1.4.34.6.3", "Unified Procedure Step - Pull", false, true},
+  {"1.2.840.10008.5.1.1.9",      "Basic Grayscale Print Management Meta",
+                                 false, false},
+  {"1.2.840.10008.5.1.1.18",     "Basic Color Print Management Meta",
+                                 false, true},
 }
+
+local CATALOGUE = {}
+for i, row in ipairs(CATALOGUE_RAW) do
+  local uid = row[1]:sub(1, 2) == "1." and row[1]
+      or (STORAGE_UID_PREFIX .. row[1])
+  CATALOGUE[i] = {
+    uid   = uid,
+    name  = row[2],
+    kind  = row[3] and "storage" or "cmd",
+    depth = row[4] and "ext" or "core",
+  }
+end
 
 -- Build presentation contexts for a probe depth, plus parallel catalogue
 -- entries. Standard and full depths append one single-syntax context per
@@ -421,22 +368,6 @@ local DIMSE_BY_UID = {
     service = "ups", label = "Pull",
     ops = {"C-FIND", "N-ACTION", "N-GET", "N-SET"},
   },
-  ["1.2.840.10008.5.1.4.34.6.4"] = {
-    service = "ups", label = "Event", ops = {"N-EVENT-REPORT"},
-  },
-  ["1.2.840.10008.5.1.4.34.4.1"] = {
-    service = "ups", label = "Push", ops = {"N-ACTION", "N-CREATE", "N-GET"},
-  },
-  ["1.2.840.10008.5.1.4.34.4.2"] = {
-    service = "ups", label = "Watch", ops = {"C-FIND", "N-ACTION", "N-GET"},
-  },
-  ["1.2.840.10008.5.1.4.34.4.3"] = {
-    service = "ups", label = "Pull",
-    ops = {"C-FIND", "N-ACTION", "N-GET", "N-SET"},
-  },
-  ["1.2.840.10008.5.1.4.34.4.4"] = {
-    service = "ups", label = "Event", ops = {"N-EVENT-REPORT"},
-  },
   ["1.2.840.10008.5.1.1.9"] = {
     service = "print", label = "Basic Grayscale", ops = PRINT_META_OPS,
   },
@@ -445,10 +376,9 @@ local DIMSE_BY_UID = {
   },
 }
 
-local STORAGE_UID_PREFIX = "1.2.840.10008.5.1.4.1.1."
-local QR_UID_PREFIX      = "1.2.840.10008.5.1.4.1.2."
+local QR_UID_PREFIX = "1.2.840.10008.5.1.4.1.2."
 local QR_OPS = { ["1"] = "C-FIND", ["2"] = "C-MOVE", ["3"] = "C-GET" }
-local QR_MODELS          = {
+local QR_MODELS = {
   ["1.2.840.10008.5.1.4.1.2.1"] = "Patient Root",
   ["1.2.840.10008.5.1.4.1.2.2"] = "Study Root",
   ["1.2.840.10008.5.1.4.1.2.3"] = "Patient/Study Only",
@@ -456,18 +386,14 @@ local QR_MODELS          = {
 
 local function classify(uid)
   local d = DIMSE_BY_UID[uid]
-  if d then
-    return d.service, d.ops, d.label
-  end
+  if d then return d.service, d.ops, d.label end
   if uid:sub(1, #STORAGE_UID_PREFIX) == STORAGE_UID_PREFIX then
     return "storage", {"C-STORE"}, nil
   end
   if uid:sub(1, #QR_UID_PREFIX) == QR_UID_PREFIX then
     local model, tail = uid:match("^(.*)%.(%d)$")
     local label, op = QR_MODELS[model], QR_OPS[tail]
-    if label and op then
-      return "qr", {op}, label
-    end
+    if label and op then return "qr", {op}, label end
   end
   return nil
 end
@@ -529,18 +455,18 @@ local function service_line(key, s)
   return table.concat(parts, "; ")
 end
 
--- Build a compact one-line Transfer Syntaxes summary for default output.
+-- Compact one-line Transfer Syntaxes summary for default text output.
 local function summarize_transfer_syntaxes(ts_uid_set)
   local uids = sorted_keys(ts_uid_set)
   local count = #uids
   if count == 0 then return nil end
 
-  local short_list = {}
-  for _, uid in ipairs(uids) do
-    short_list[#short_list + 1] = TS_SHORT_NAMES[uid]
-      or dicom.TRANSFER_SYNTAX_NAMES[uid] or uid
-  end
   if count <= 4 then
+    local short_list = {}
+    for _, uid in ipairs(uids) do
+      short_list[#short_list + 1] = TS_SHORT_NAMES[uid]
+          or dicom.TRANSFER_SYNTAX_NAMES[uid] or uid
+    end
     table.sort(short_list)
     return table.concat(short_list, ", ")
   end
@@ -556,8 +482,7 @@ local function summarize_transfer_syntaxes(ts_uid_set)
     parts[#parts + 1] = "Implicit VR LE"
   end
 
-  local seen_fam = {}
-  local extras = {}
+  local seen_fam, extras = {}, {}
   for _, uid in ipairs(uids) do
     if uid ~= TS.EXPLICIT_LE and uid ~= TS.IMPLICIT_LE then
       local fam = TS_FAMILIES[uid]
@@ -584,35 +509,27 @@ local function cert_date(d)
   return tostring(d)
 end
 
-local function cert_table(cert)
-  local t = stdnse.output_table()
-  t["Subject"] = cert.subject and cert.subject.commonName or "?"
-  t["Issuer"]  = cert.issuer  and cert.issuer.commonName  or "?"
-  if cert.validity and cert.validity.notAfter then
-    t["Not After"] = cert_date(cert.validity.notAfter)
+-- Normalize DN tables before comparing so unmapped OID table keys
+-- ({1,2,840,...} from nse_ssl_cert.cc) compare by value, not reference.
+local function normalize_dn(dn)
+  local norm, n = {}, 0
+  for k, v in pairs(dn) do
+    local key = type(k) == "table" and table.concat(k, ".") or tostring(k)
+    norm[key] = tostring(v)
+    n = n + 1
   end
-  if cert.pubkey then
-    local kline = tostring(cert.pubkey.type or "?")
-    if cert.pubkey.bits then
-      kline = kline .. " " .. tostring(cert.pubkey.bits) .. "-bit"
-    end
-    t["Public Key"] = kline
-  end
-  if cert.sig_algorithm then
-    t["Signature"] = tostring(cert.sig_algorithm)
-  end
-  return t
+  return norm, n
 end
 
 local function dn_equal(a, b)
   if type(a) ~= "table" or type(b) ~= "table" then return false end
-  local count_a, count_b = 0, 0
-  for k, v in pairs(a) do
-    count_a = count_a + 1
-    if b[k] ~= v then return false end
+  local na, ca = normalize_dn(a)
+  local nb, cb = normalize_dn(b)
+  if ca == 0 or ca ~= cb then return false end
+  for k, v in pairs(na) do
+    if nb[k] ~= v then return false end
   end
-  for _ in pairs(b) do count_b = count_b + 1 end
-  return count_a > 0 and count_a == count_b
+  return true
 end
 
 local function cert_findings(cert, out)
@@ -660,7 +577,6 @@ end
 -- Single deduplicated Security list derived from the association alone.
 local function security_lines(services, called_aet, info, qr_aet_reject)
   local lines = {}
-
   if info.tls then
     lines[#lines + 1] = "DICOM over TLS (no mutual TLS / client cert)"
     if info.cert then cert_findings(info.cert, lines) end
@@ -670,7 +586,7 @@ local function security_lines(services, called_aet, info, qr_aet_reject)
 
   if qr_aet_reject then
     local field = (qr_aet_reject.reason == 3) and "Calling-AET"
-      or (qr_aet_reject.reason == 7) and "Called-AET" or "AE-title"
+        or (qr_aet_reject.reason == 7) and "Called-AET" or "AE-title"
     lines[#lines + 1] = string.format(
       "Partial AE-title restriction (Q/R + MWL enforced %s; "
       .. "Verification/Storage open)", field)
@@ -687,7 +603,6 @@ local function security_lines(services, called_aet, info, qr_aet_reject)
   elseif has_st then
     lines[#lines + 1] = "Unauthenticated Storage accepted"
   end
-
   return lines
 end
 
@@ -701,9 +616,7 @@ local REJECT_HINTS = {
     [3] = "Calling-AET not recognized - try dicom.calling_aet=<AET>",
     [7] = "Called-AET not recognized - try dicom.called_aet=<AET>",
   },
-  [2] = {
-    [2] = "Protocol version mismatch",
-  },
+  [2] = { [2] = "Protocol version mismatch" },
   [3] = {
     [1] = "SCP busy (association pool full) after retries - rescan later",
     [2] = "SCP busy (association pool full) after retries - rescan later",
@@ -730,20 +643,14 @@ end
 
 local function is_aet_reject(err)
   return type(err) == "table" and err.source == 1
-    and (err.reason == 3 or err.reason == 7)
+      and (err.reason == 3 or err.reason == 7)
 end
 
--- Only attempt an automatic TLS retry on plaintext failure when targeting
--- the IANA DICOM-TLS port (2762) or when the peer returned a TLS alert (21)
--- or TLS handshake (22) record, avoiding multi-connection cascades on
--- non-DICOM ports.
-local function looks_like_tls_response(err, port)
-  if tonumber(port.number) == 2762 then
-    return true
-  end
-  local s = tostring(err or "")
-  local pdu = tonumber(s:match("unexpected response PDU type: (%d+)"))
-  return pdu == 21 or pdu == 22
+local function merge_opts(base, extra)
+  local out = {}
+  for k, v in pairs(base or {}) do out[k] = v end
+  for k, v in pairs(extra or {}) do out[k] = v end
+  return out
 end
 
 -- Re-probe non-Q/R contexts when an SCP enforces an AE-title allowlist only
@@ -753,7 +660,7 @@ local function retry_without_qr(host, port, calling_ae, called_ae, pcs,
   local non_qr_pcs, non_qr_idx, qr_count = {}, {}, 0
   for i, pc in ipairs(pcs) do
     local answered = pc_results and pc_results[i]
-      and pc_results[i].result ~= nil
+        and pc_results[i].result ~= nil
     if not answered then
       if is_qr_uid(pc.abstract_syntax) then
         qr_count = qr_count + 1
@@ -763,17 +670,14 @@ local function retry_without_qr(host, port, calling_ae, called_ae, pcs,
       end
     end
   end
-  if qr_count == 0 or #non_qr_pcs == 0 then
-    return false
-  end
+  if qr_count == 0 or #non_qr_pcs == 0 then return false end
+
   stdnse.debug1(
-    "Q/R AET reject suspected; retrying %d non-Q/R contexts", #non_qr_pcs)
-  local ok2, _, sub_results, sub_info =
-    dicom.associate_extended(
+      "Q/R AET reject suspected; retrying %d non-Q/R contexts", #non_qr_pcs)
+  local ok2, _, sub_results, sub_info = dicom.associate_extended(
       host, port, calling_ae, called_ae, non_qr_pcs, opts)
-  if not ok2 then
-    return false
-  end
+  if not ok2 then return false end
+
   pc_results = pc_results or {}
   for i, pc in ipairs(pcs) do
     pc_results[i] = pc_results[i] or {
@@ -787,7 +691,7 @@ local function retry_without_qr(host, port, calling_ae, called_ae, pcs,
   if info then
     info.associations = info.associations + 1 + sub_info.associations
     info.associations_planned = info.associations
-      + (sub_info.associations_planned - sub_info.associations)
+        + (sub_info.associations_planned - sub_info.associations)
     info.errors = sub_info.errors
   else
     sub_info.associations = 1 + sub_info.associations
@@ -798,7 +702,7 @@ local function retry_without_qr(host, port, calling_ae, called_ae, pcs,
     source      = initial_err and initial_err.source or 1,
     reason      = initial_err and initial_err.reason or 3,
     reason_text = initial_err and initial_err.reason_text
-      or "calling-AE-title-not-recognized",
+        or "calling-AE-title-not-recognized",
     count       = qr_count,
   }
   return true, pc_results, info, rj
@@ -809,13 +713,6 @@ local VERIFICATION_CANARY = {
     transfer_syntaxes = TS_CMD },
 }
 
-local function merge_opts(base, extra)
-  local out = {}
-  for k, v in pairs(base or {}) do out[k] = v end
-  for k, v in pairs(extra or {}) do out[k] = v end
-  return out
-end
-
 -- Step down to 4 KB / 16-PC batches if a fragile legacy SCP aborts, resets,
 -- or rejects a multi-KB proposal while still accepting a Verification canary.
 local function retry_fragile(host, port, calling_ae, called_ae, err, opts)
@@ -825,25 +722,23 @@ local function retry_fragile(host, port, calling_ae, called_ae, err, opts)
   else
     local s = tostring(err or "")
     eligible = (s:find("A%-ABORT") ~= nil)
-      or (s:find("CONNECTION_RESET") ~= nil)
+        or (s:find("CONNECTION_RESET") ~= nil)
   end
-  if not eligible then
-    return false
-  end
-  local cok = dicom.associate_extended(
-    host, port, calling_ae, called_ae, VERIFICATION_CANARY, opts)
-  if not cok then
-    return false
-  end
+  if not eligible then return false end
+
+  local cok = dicom.associate_extended(host, port, calling_ae, called_ae,
+      VERIFICATION_CANARY, merge_opts(opts, { no_cache = true }))
+  if not cok then return false end
+
   stdnse.debug1("Verification canary succeeded; stepping down to fragile")
   local bpcs, bentries = build_pcs("fragile")
   local fopts = merge_opts(opts, { max_pcs = 16, max_rq_bytes = 4096 })
-  local bok, berr, bresults, binfo =
-    dicom.associate_extended(host, port, calling_ae, called_ae, bpcs, fopts)
+  local bok, berr, bresults, binfo = dicom.associate_extended(
+      host, port, calling_ae, called_ae, bpcs, fopts)
   local qr_rj = nil
   if not bok and is_aet_reject(berr) then
     bok, bresults, binfo, qr_rj = retry_without_qr(
-      host, port, calling_ae, called_ae, bpcs, nil, nil, berr, fopts)
+        host, port, calling_ae, called_ae, bpcs, nil, nil, berr, fopts)
   end
   if not bok then return false end
   binfo.associations = binfo.associations + 2
@@ -851,20 +746,29 @@ local function retry_fragile(host, port, calling_ae, called_ae, err, opts)
   return true, bpcs, bentries, bresults, binfo, qr_rj
 end
 
+-- Format human-readable output matching stdnse.output_table() indentation
+-- while keeping XML element/table types stable across verbosity levels.
+local function append_list(lines, title, items)
+  lines[#lines + 1] = "  " .. title .. ":"
+  for _, v in ipairs(items) do
+    lines[#lines + 1] = "    " .. v
+  end
+end
+
 -- ---------- action ----------
 
 action = function(host, port)
   local probe = (stdnse.get_script_args(SCRIPT_NAME .. ".probe")
-    or "standard"):lower()
+      or "standard"):lower()
   if not PROBE_DEPTHS[probe] then
     stdnse.debug1("Unknown probe depth %q, using 'standard'", probe)
     probe = "standard"
   end
 
   local called_ae = stdnse.get_script_args(SCRIPT_NAME .. ".called_ae")
-    or stdnse.get_script_args("dicom.called_aet")
+      or stdnse.get_script_args("dicom.called_aet")
   local calling_ae = stdnse.get_script_args(SCRIPT_NAME .. ".calling_ae")
-    or stdnse.get_script_args("dicom.calling_aet")
+      or stdnse.get_script_args("dicom.calling_aet")
 
   local timeout_s
   local timeout_arg = stdnse.get_script_args(SCRIPT_NAME .. ".timeout")
@@ -874,7 +778,7 @@ action = function(host, port)
       timeout_s = parsed
     else
       stdnse.debug1("Invalid timeout %q (%s); using default",
-        tostring(timeout_arg), tostring(terr))
+          tostring(timeout_arg), tostring(terr))
     end
   end
 
@@ -895,58 +799,54 @@ action = function(host, port)
   local is_tls = dicom.tls_enabled(port)
   local active_opts = base_opts
   local ok, err, pc_results, info = dicom.associate_extended(
-    host, port, calling_ae, called_ae, pcs, active_opts)
-  local out = stdnse.output_table()
-  local qr_aet_reject = nil
-  local downgraded_from = nil
+      host, port, calling_ae, called_ae, pcs, active_opts)
+  local qr_aet_reject, downgraded_from = nil, nil
 
   if not ok then
     if is_aet_reject(err) then
       local recovered
       recovered, pc_results, info, qr_aet_reject = retry_without_qr(
-        host, port, calling_ae, called_ae, pcs, nil, nil, err, active_opts)
+          host, port, calling_ae, called_ae, pcs, nil, nil, err, active_opts)
       if recovered then ok = true end
     elseif type(err) ~= "table" and not is_tls
         and stdnse.get_script_args("dicom.tls") == nil
-        and looks_like_tls_response(err, port) then
+        and info and (info.pdu_type == 21 or info.pdu_type == 22) then
+      -- Peer replied to plaintext with a TLS alert/handshake record.
       local tls_opts = merge_opts(base_opts, { tls = true })
       local tok, terr, tresults, tinfo = dicom.associate_extended(
-        host, port, calling_ae, called_ae, pcs, tls_opts)
+          host, port, calling_ae, called_ae, pcs, tls_opts)
       if tok then
         ok, pc_results, info, is_tls, active_opts =
-          true, tresults, tinfo, true, tls_opts
+            true, tresults, tinfo, true, tls_opts
       elseif is_aet_reject(terr) then
         local trec, tr2, ti2, trj = retry_without_qr(
-          host, port, calling_ae, called_ae, pcs, nil, nil, terr, tls_opts)
+            host, port, calling_ae, called_ae, pcs, nil, nil, terr, tls_opts)
         if trec then
           ok, pc_results, info, qr_aet_reject, is_tls, active_opts =
-            true, tr2, ti2, trj, true, tls_opts
+              true, tr2, ti2, trj, true, tls_opts
         else
-          err, is_tls, active_opts = terr, true, tls_opts
+          err, info, is_tls, active_opts = terr, tinfo, true, tls_opts
         end
-      elseif type(terr) == "table" then
-        err, is_tls, active_opts = terr, true, tls_opts
+      elseif type(terr) == "table" or (tinfo and tinfo.mtls) then
+        err, info, is_tls, active_opts = terr, tinfo, true, tls_opts
       elseif probe ~= "basic" and tostring(terr or ""):find("A%-ABORT") then
         local frec, fpcs, fentries, fresults, finfo, frj = retry_fragile(
-          host, port, calling_ae, called_ae, terr, tls_opts)
+            host, port, calling_ae, called_ae, terr, tls_opts)
         if frec then
           ok, is_tls, active_opts = true, true, tls_opts
           downgraded_from = probe
           probe, pcs, entries, pc_results, info, qr_aet_reject =
-            "fragile", fpcs, fentries, fresults, finfo, frj
+              "fragile", fpcs, fentries, fresults, finfo, frj
         end
-      elseif dicom.is_likely_mtls_error(terr)
-          and dicom.is_expected_dicom_tls_port(port) then
-        err, is_tls, active_opts = terr, true, tls_opts
       end
     elseif probe ~= "basic" then
       local recovered, bpcs, bentries, bresults, binfo, brj = retry_fragile(
-        host, port, calling_ae, called_ae, err, active_opts)
+          host, port, calling_ae, called_ae, err, active_opts)
       if recovered then
         ok = true
         downgraded_from = probe
         probe, pcs, entries, pc_results, info, qr_aet_reject =
-          "fragile", bpcs, bentries, bresults, binfo, brj
+            "fragile", bpcs, bentries, bresults, binfo, brj
       end
     end
   end
@@ -961,8 +861,8 @@ action = function(host, port)
           reason_text = msg:match("([%w-]+%-AE%-title%-not%-recognized)"),
         }
         local recovered, new_results, new_info, new_rj = retry_without_qr(
-          host, port, calling_ae, called_ae, pcs, pc_results, info, rj,
-          active_opts)
+            host, port, calling_ae, called_ae, pcs, pc_results, info, rj,
+            active_opts)
         if recovered then
           pc_results, info, qr_aet_reject = new_results, new_info, new_rj
         end
@@ -971,32 +871,24 @@ action = function(host, port)
     end
   end
 
+  local out = stdnse.output_table()
   if not ok then
     if type(err) ~= "table" then
       stdnse.debug1("Association failed: %s", err)
-      if is_tls and dicom.is_likely_mtls_error(err)
-          and dicom.is_expected_dicom_tls_port(port) then
+      if info and info.mtls then
         out["Status"] = "TLS endpoint detected, but DICOM association failed."
         out["TLS Hint"] = "Server likely requires Mutual TLS (mTLS) "
-          .. "with valid client certificates."
+            .. "with valid client certificates."
         out["Error"] = tostring(err or "")
         mark_dicom_service(host, port, true, false)
-        return out
-      end
-      if not is_tls and tonumber(port.number) == 2762 then
-        out["Status"] = "Possible DICOM/TLS endpoint "
-          .. "(plaintext A-ASSOCIATE not accepted)"
-        out["TLS Hint"] = "Port 2762 is open; rerun with -sV or "
-          .. "--script-args dicom.tls=true to confirm."
-        out["Error"] = tostring(err or "")
         return out
       end
       return nil
     end
     out["Status"] = string.format("Association rejected (%s / %s / %s)",
-      err.result_text or "?", err.source_text or "?", err.reason_text or "?")
+        err.result_text or "?", err.source_text or "?", err.reason_text or "?")
     out["Hint"] = REJECT_HINTS[err.source]
-      and REJECT_HINTS[err.source][err.reason]
+        and REJECT_HINTS[err.source][err.reason]
     mark_dicom_service(host, port, is_tls, true)
     return out
   end
@@ -1004,7 +896,7 @@ action = function(host, port)
   -- Implementation identification and service version reporting.
   local verbose = nmap.verbosity() > 1
   local _, vendor, clean_version, device_vendor =
-    dicom.resolve_vendor_info(info.impl_version, info.impl_uid)
+      dicom.resolve_vendor_info(info.impl_version, info.impl_uid)
   if vendor then
     port.version.product = vendor
     if clean_version then port.version.version = clean_version end
@@ -1024,26 +916,9 @@ action = function(host, port)
     end
   elseif device_vendor then
     impl_str = device_vendor
-      .. (clean_version and (" " .. clean_version) or "")
-  elseif info.impl_version then
-    impl_str = info.impl_version
+        .. (clean_version and (" " .. clean_version) or "")
   else
-    impl_str = "Unknown"
-  end
-  out["Implementation"] = impl_str
-
-  if verbose or not vendor then
-    if info.impl_uid then out["Class UID"] = info.impl_uid end
-    if info.impl_version
-        and (not vendor or clean_version ~= info.impl_version) then
-      out["Version"] = info.impl_version
-    end
-  end
-
-  if info.max_pdu == 0 then
-    out["Max PDU"] = "0 (unlimited)"
-  elseif info.max_pdu then
-    out["Max PDU"] = info.max_pdu
+    impl_str = info.impl_version or "Unknown"
   end
 
   local accepted, rejected = {}, {}
@@ -1067,7 +942,7 @@ action = function(host, port)
       local name = entry.name
       if r.result == 0 then
         local ts_label = dicom.TRANSFER_SYNTAX_NAMES[r.accepted_ts]
-          or r.accepted_ts or "(unknown TS)"
+            or r.accepted_ts or "(unknown TS)"
         accepted[#accepted + 1] = string.format("%s - %s", name, ts_label)
         if r.accepted_ts then
           accepted_ts_uids[r.accepted_ts] = true
@@ -1097,11 +972,12 @@ action = function(host, port)
       }
     end
     local fok, _, fresults, finfo = dicom.associate_extended(
-      host, port, calling_ae, called_ae, ts_pcs, active_opts)
+        host, port, calling_ae, called_ae, ts_pcs,
+        merge_opts(active_opts, { no_cache = true }))
     if fok and fresults then
       info.associations = info.associations + finfo.associations
       info.associations_planned = info.associations_planned
-        + finfo.associations_planned
+          + finfo.associations_planned
       for k, fr in ipairs(fresults) do
         local ts_uid = TS_STORAGE[probe][k]
         local ts_label = dicom.TRANSFER_SYNTAX_NAMES[ts_uid] or ts_uid
@@ -1115,7 +991,30 @@ action = function(host, port)
     end
   end
 
-  -- Probe details shown under -v or on partial/downgraded scans.
+  -- Build stable XML table (out) and compact text output (lines) in parallel.
+  local lines = {}
+  local function add_kv(key, val, show_text)
+    out[key] = val
+    if show_text ~= false then
+      lines[#lines + 1] = string.format("  %s: %s", key, tostring(val))
+    end
+  end
+
+  add_kv("Implementation", impl_str)
+  if info.impl_uid then
+    add_kv("Class UID", info.impl_uid, verbose or not vendor)
+  end
+  if info.impl_version
+      and (not vendor or clean_version ~= info.impl_version) then
+    add_kv("Version", info.impl_version, verbose or not vendor)
+  end
+
+  if info.max_pdu == 0 then
+    add_kv("Max PDU", "0 (unlimited)")
+  elseif info.max_pdu then
+    add_kv("Max PDU", info.max_pdu)
+  end
+
   if verbose or info.errors or downgraded_from then
     local n = info.associations
     if info.errors then
@@ -1123,92 +1022,102 @@ action = function(host, port)
       for _, r in ipairs(pc_results) do
         if r.result ~= nil then answered = answered + 1 end
       end
-      out["Probe"] = string.format(
-        "%s (%d of %d contexts answered, %d of %d associations)",
-        probe, answered, #pcs, n, info.associations_planned)
-      out["Warning"] = "results are partial: "
-        .. table.concat(info.errors, "; ")
+      add_kv("Probe", string.format(
+          "%s (%d of %d contexts answered, %d of %d associations)",
+          probe, answered, #pcs, n, info.associations_planned))
+      add_kv("Warning", "results are partial: "
+          .. table.concat(info.errors, "; "))
     else
       local dnote = downgraded_from and string.format(
-        ", auto-downgraded from %s for fragile SCP", downgraded_from) or ""
+          ", auto-downgraded from %s for fragile SCP", downgraded_from) or ""
       local what = (ts_probe_count > 0)
-        and string.format("%d SOP class%s + %d transfer syntaxes",
-          sop_count, sop_count == 1 and "" or "es", ts_probe_count)
-        or string.format("%d SOP class%s",
-          sop_count, sop_count == 1 and "" or "es")
-      out["Probe"] = string.format("%s (%s, %d association%s%s)",
-        probe, what, n, n == 1 and "" or "s", dnote)
+          and string.format("%d SOP class%s + %d transfer syntaxes",
+              sop_count, sop_count == 1 and "" or "es", ts_probe_count)
+          or string.format("%d SOP class%s",
+              sop_count, sop_count == 1 and "" or "es")
+      add_kv("Probe", string.format("%s (%s, %d association%s%s)",
+          probe, what, n, n == 1 and "" or "s", dnote))
     end
   end
 
   local services = summarize_services(pc_results, entries)
-  local svc_out = stdnse.output_table()
-  local has_services = false
+  local svc_out, svc_lines = stdnse.output_table(), {}
   local qr_aet_arg = qr_aet_reject and (
-    (qr_aet_reject.reason == 7) and "dicom.called_aet"
-    or (qr_aet_reject.reason == 3) and "dicom.calling_aet"
-    or "dicom.called_aet / dicom.calling_aet")
+      (qr_aet_reject.reason == 7) and "dicom.called_aet"
+      or (qr_aet_reject.reason == 3) and "dicom.calling_aet"
+      or "dicom.called_aet / dicom.calling_aet")
   for _, spec in ipairs(SERVICE_ORDER) do
     local s = services[spec.key]
+    local val
     if qr_aet_reject and spec.key == "qr" and not s then
-      svc_out[spec.label] = string.format(
-        "gated (%s - pass a recognized %s)",
-        qr_aet_reject.reason_text or "AET rejected", qr_aet_arg)
-      has_services = true
+      val = string.format("gated (%s - pass a recognized %s)",
+          qr_aet_reject.reason_text or "AET rejected", qr_aet_arg)
     elseif qr_aet_reject and spec.key == "modality_worklist"
         and not s and verbose then
-      svc_out[spec.label] = string.format(
-        "gated (%s - pass a recognized %s)",
-        qr_aet_reject.reason_text or "AET rejected", qr_aet_arg)
-      has_services = true
+      val = string.format("gated (%s - pass a recognized %s)",
+          qr_aet_reject.reason_text or "AET rejected", qr_aet_arg)
     elseif verbose or (s and s.accepted) then
-      svc_out[spec.label] = service_line(spec.key, s)
-      has_services = true
+      val = service_line(spec.key, s)
+    end
+    if val then
+      svc_out[spec.label] = val
+      svc_lines[#svc_lines + 1] = spec.label .. ": " .. val
     end
   end
-  if has_services then out["Services"] = svc_out end
+  if #svc_lines > 0 then
+    out["Services"] = svc_out
+    append_list(lines, "Services", svc_lines)
+  end
 
+  -- Accepted SOP Classes: always a <table> in XML; compact count in default.
+  out["Accepted SOP Classes"] = accepted
   if verbose and #accepted > 0 then
-    out["Accepted SOP Classes"] = accepted
+    append_list(lines, "Accepted SOP Classes", accepted)
   elseif #accepted == 0 then
-    out["Accepted SOP Classes"] = string.format("0 of %d", sop_count)
+    lines[#lines + 1] = string.format(
+        "  Accepted SOP Classes: 0 of %d", sop_count)
   elseif probe == "basic" then
-    out["Accepted SOP Classes"] = string.format(
-      "%d of %d (%s)", #accepted, sop_count, accepted[1])
+    lines[#lines + 1] = string.format(
+        "  Accepted SOP Classes: %d of %d (%s)",
+        #accepted, sop_count, accepted[1])
   else
-    out["Accepted SOP Classes"] = string.format(
-      "%d of %d (use -v to list all)", #accepted, sop_count)
+    lines[#lines + 1] = string.format(
+        "  Accepted SOP Classes: %d of %d (use -v to list all)",
+        #accepted, sop_count)
   end
 
-  if next(accepted_ts_uids) then
+  -- Transfer Syntaxes: always a <table> in XML; compact summary in default.
+  local ts_sorted = sorted_keys(accepted_ts_names)
+  if #ts_sorted > 0 then
+    out["Transfer Syntaxes"] = ts_sorted
     if verbose then
-      out["Transfer Syntaxes"] = sorted_keys(accepted_ts_names)
+      append_list(lines, "Transfer Syntaxes", ts_sorted)
     else
-      out["Transfer Syntaxes"] = summarize_transfer_syntaxes(accepted_ts_uids)
+      lines[#lines + 1] = "  Transfer Syntaxes: "
+          .. summarize_transfer_syntaxes(accepted_ts_uids)
     end
   end
 
-  out["Security"] = security_lines(services, called_ae, info, qr_aet_reject)
-  if verbose and info.tls and info.cert then
-    out["TLS Certificate"] = cert_table(info.cert)
-  end
+  local sec = security_lines(services, called_ae, info, qr_aet_reject)
+  out["Security"] = sec
+  append_list(lines, "Security", sec)
 
   -- Rejected SOP classes and codecs logged at debug level (-d).
   for _, code in ipairs(DEBUG_RESULT_ORDER) do
     local names = rejected[code]
     if names then
       stdnse.debug1("%s (%d): %s", dicom.PC_RESULT_NAMES[code], #names,
-        table.concat(names, ", "))
+          table.concat(names, ", "))
     end
   end
   if rejected.unknown then
     stdnse.debug1("unknown-result (%d): %s", #rejected.unknown,
-      table.concat(rejected.unknown, ", "))
+        table.concat(rejected.unknown, ", "))
   end
   if #rejected_ts > 0 then
     stdnse.debug1("transfer-syntaxes-not-supported (%d): %s",
-      #rejected_ts, table.concat(rejected_ts, ", "))
+        #rejected_ts, table.concat(rejected_ts, ", "))
   end
 
-  return out
+  return out, "\n" .. table.concat(lines, "\n")
 end

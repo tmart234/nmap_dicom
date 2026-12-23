@@ -52,7 +52,7 @@ run <code>dicom-brute</code> first.
 -- |   Services:
 -- |     Verification: C-ECHO
 -- |     Storage: C-STORE (25 SOP classes)
--- |     Query/Retrieve: C-FIND, C-GET, C-MOVE (Patient Root, Study Root)
+-- |     Query/Retrieve: C-FIND, C-GET, C-MOVE (Study Root)
 -- |   Accepted SOP Classes: 32 of 36 (use -v to list all)
 -- |   Transfer Syntaxes: 8 accepted (Explicit/Implicit VR LE, Deflate, JPEG,
 -- |     JPEG 2000, RLE)
@@ -63,12 +63,13 @@ run <code>dicom-brute</code> first.
 --
 -- @xmloutput
 -- <elem key="Implementation">Orthanc 1.12.4</elem>
+-- <elem key="Class UID">1.2.826.0.1.3680043.2.1545.1</elem>
+-- <elem key="Version">Orthanc 1.12.4</elem>
 -- <elem key="Max PDU">16384</elem>
 -- <table key="Services">
 --   <elem key="Verification">C-ECHO</elem>
 --   <elem key="Storage">C-STORE (25 SOP classes)</elem>
---   <elem key="Query/Retrieve">C-FIND, C-GET, C-MOVE (Patient Root,
---     Study Root)</elem>
+--   <elem key="Query/Retrieve">C-FIND, C-GET, C-MOVE (Study Root)</elem>
 -- </table>
 -- <table key="Accepted SOP Classes">
 --   <elem>Verification - Explicit VR Little Endian</elem>
@@ -96,7 +97,6 @@ author = {
 }
 license = "Same as Nmap--See https://nmap.org/book/man-legal.html"
 categories = {"default", "discovery", "safe"}
-dependencies = {"dicom-brute"}
 
 local datetime  = require "datetime"
 local dicom     = require "dicom"

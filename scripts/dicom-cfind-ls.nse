@@ -1,7 +1,6 @@
 description = [[
 Enumerates studies, series, and instances on a DICOM Service Class Provider
-(SCP) using C-FIND queries, and optionally retrieves matching instances via
-C-GET when <code>dicom-cfind-ls.save</code> is set.
+(SCP) using read-only C-FIND queries.
 
 By default, queries descend to <code>SERIES</code> level and request
 <code>NumberOfSeriesRelatedInstances</code> (0020,1209) so per-series
@@ -10,13 +9,7 @@ output are bounded (25 results per query, 50 sub-queries, and 40 listing
 lines by default; use <code>-v</code> to expand), and associations are
 serialized per host and reused across queries.
 
-When <code>dicom-cfind-ls.private_tags</code> or <code>save</code> is
-enabled, queries automatically descend to <code>IMAGE</code> level and scan
-private elements and <code>EncapsulatedDocument</code> (0042,0011) values
-for embedded executable, archive, or script headers (MZ/PE, ELF, Mach-O,
-ZIP/JAR, shebang scripts, or non-clinical encapsulated payloads). Because
-SQL-indexed PACS servers rarely index private elements for C-FIND, full
-private-tag inspection may require <code>save</code> (C-GET).
+Use <code>dicom-get</code> to retrieve DICOM instances via C-GET.
 ]]
 
 ---
@@ -30,9 +23,6 @@ private-tag inspection may require <code>save</code> (C-GET).
 -- nmap -p 4242 --script dicom-cfind-ls \
 --   --script-args dicom-cfind-ls.private_tags='00091001:LO;00291010:OB' \
 --   <target>
--- @usage
--- nmap -p 4242 --script dicom-cfind-ls \
---   --script-args 'dicom-cfind-ls.save=/tmp/dicom-dump' <target>
 --
 -- @args dicom-cfind-ls.called_ae     Target AE Title (default: dicom.called_aet
 --                                    or "ANY-SCP").
@@ -40,7 +30,7 @@ private-tag inspection may require <code>save</code> (C-GET).
 --                                    or "FINDSCU").
 -- @args dicom-cfind-ls.level         Deepest query level: PATIENT, STUDY,
 --                                    SERIES (default), or IMAGE (auto-selected
---                                    when save or private_tags is set).
+--                                    when private_tags is set).
 -- @args dicom-cfind-ls.max_results   Maximum results per query (default: 25).
 -- @args dicom-cfind-ls.timeout       Response timeout time spec (default: 10s).
 -- @args dicom-cfind-ls.max_pdu       Max PDU length in bytes (default: 16384).
@@ -48,13 +38,9 @@ private-tag inspection may require <code>save</code> (C-GET).
 -- @args dicom-cfind-ls.patient_id    Filter by PatientID (default: all).
 -- @args dicom-cfind-ls.study_date    Filter by StudyDate (YYYYMMDD or range).
 -- @args dicom-cfind-ls.modality      Filter by Modality (CT, MR, etc.).
--- @args dicom-cfind-ls.private_tags  "true"/"all" probes common vendor private
---                                    blocks at IMAGE level, or specify tags as
---                                    "GGGGEEEE[:VR];..." (auto-reserves
---                                    Private Creator).
--- @args dicom-cfind-ls.save          Directory to save instances via C-GET and
---                                    scan downloaded objects for embedded
---                                    payloads.
+-- @args dicom-cfind-ls.private_tags  Optional private return keys to request as
+--                                    "GGGGEEEE[:VR];..." (auto-reserves Private
+--                                    Creator).
 -- @args dicom-cfind-ls.info_model    "study" (default, falls back to "patient")
 --                                    or "patient".
 --
@@ -89,13 +75,12 @@ private-tag inspection may require <code>save</code> (C-GET).
 --   <elem>  [Study] 20250115 - CT Abdomen (CT) 1.2.3.4.5.1</elem>
 --   <elem>    [Series] #1 CT (30 images) 1.2.3.4.5.1.1</elem>
 -- </table>
--- <table key="WARNING">
---   <elem>Patient data accessible without authentication</elem>
--- </table>
+-- <elem key="WARNING">Patient data accessible without authentication</elem>
 --
 -- @see dicom-info.nse
 -- @see dicom-ping.nse
 -- @see dicom-brute.nse
+-- @see dicom-get.nse
 ---
 
 author = {
@@ -106,7 +91,6 @@ license = "Same as Nmap--See https://nmap.org/book/man-legal.html"
 categories = {"discovery", "safe"}
 
 local dicom     = require "dicom"
-local lfs       = require "lfs"
 local math      = require "math"
 local nmap      = require "nmap"
 local shortport = require "shortport"
@@ -128,34 +112,9 @@ local DEFAULT_RETRIES           = 2
 
 local CFIND_TS = { TS.EXPLICIT_LE, TS.IMPLICIT_LE, TS.EXPLICIT_BE }
 
--- Transfer syntaxes proposed for Storage sub-operations during C-GET so
--- PACS storing JPEG/JPEG2000/RLE/HTJ2K without transcoding still succeed.
-local CGET_STORE_TS = {
-  TS.EXPLICIT_LE, TS.IMPLICIT_LE,
-  TS.JPEG_LOSSLESS, TS.JPEG_LOSSLESS_NH, TS.JPEG_BASELINE, TS.JPEG_EXTENDED,
-  TS.JPEG_LS, TS.JPEG_LS_LOSSY,
-  TS.JPEG2000_LOSSLESS, TS.JPEG2000,
-  TS.HTJ2K_LOSSLESS, TS.HTJ2K_LOSSLESS_RPCL, TS.HTJ2K,
-  TS.RLE, TS.EXPLICIT_BE, TS.DEFLATED_LE,
-}
-
 local function tag(g, e, vr, val)
   return { group = g, elem = e, vr = vr, value = val or "" }
 end
-
--- Common vendor Private Creator and data blocks probed when
--- dicom-cfind-ls.private_tags is "true" or "all" (GE, Siemens, Philips,
--- Canon/Toshiba).
-local DEFAULT_PRIVATE_TAGS = {
-  tag(0x0009, 0x0010, "LO"), tag(0x0009, 0x1001, "UN"),
-  tag(0x0011, 0x0010, "LO"), tag(0x0019, 0x0010, "LO"),
-  tag(0x0019, 0x100A, "UN"), tag(0x0021, 0x0010, "LO"),
-  tag(0x0025, 0x0010, "LO"), tag(0x0029, 0x0010, "LO"),
-  tag(0x0029, 0x1010, "UN"), tag(0x0029, 0x1020, "UN"),
-  tag(0x0043, 0x0010, "LO"), tag(0x0043, 0x1001, "UN"),
-  tag(0x2001, 0x0010, "LO"), tag(0x2005, 0x0010, "LO"),
-  tag(0x7005, 0x0010, "LO"),
-}
 
 portrule = shortport.port_or_service(
   {104, 2345, 2761, 2762, 4242, 11112}, {"dicom", "dicom-tls"}, "tcp", "open")
@@ -185,32 +144,10 @@ local function effective_max_pdu(server_max_pdu, client_max_pdu)
   return client_max_pdu
 end
 
--- Create a directory path recursively using lfs.mkdir (no shell invocation).
-local function mkdir_p(path)
-  if not path or path == "" then return end
-  local sep = path:find("\\", 1, true) and "\\" or "/"
-  local acc = (path:sub(1, 1) == "/") and "/" or ""
-  for part in path:gmatch("[^/\\]+") do
-    acc = (acc == "") and part
-        or (acc == "/" and ("/" .. part) or (acc .. sep .. part))
-    if not acc:match("^[A-Za-z]:$") then lfs.mkdir(acc) end
-  end
-end
-
--- Build private query tags, auto-reserving Private Creator (gggg,00xx) when
--- a private data element (gggg,xxee) is requested.
+-- Build explicit private query tags, auto-reserving Private Creator (gggg,00xx)
+-- when a private data element (gggg,xxee) is requested.
 local function build_private_query_tags(priv_arg)
   if not priv_arg or priv_arg == "" then return {} end
-  local low = tostring(priv_arg):lower()
-  if low == "false" or low == "no" or low == "0" or low == "off" then
-    return {}
-  end
-  if low == "true" or low == "yes" or low == "1"
-      or low == "all" or low == "on" then
-    local copy = {}
-    for i, t in ipairs(DEFAULT_PRIVATE_TAGS) do copy[i] = t end
-    return copy
-  end
   local parsed = dicom.parse_tag_spec(priv_arg)
   local creators_seen = {}
   for _, t in ipairs(parsed) do
@@ -251,39 +188,18 @@ local function combine_tags(base, extra)
   return out
 end
 
-local function record_payload_alerts(alerts, seen, scope_id, findings)
-  for _, p in ipairs(findings or {}) do
-    if p.signature then
-      local label = p.creator
-          and string.format("%s (%s)", p.tag, p.creator) or p.tag
-      local size_s = p.raw_len and string.format(" (%d bytes)", p.raw_len) or ""
-      local msg = string.format("SUSPICIOUS PAYLOAD in %s [%s]: %s%s",
-          scope_id, label, p.signature, size_s)
-      if not seen[msg] then
-        seen[msg] = true
-        alerts[#alerts + 1] = msg
-      end
-    end
-  end
-end
-
 local function format_private_lines(priv_list, indent)
   local out = {}
   for _, p in ipairs(priv_list or {}) do
-    local suffix = ""
-    if p.signature then
-      local len_s = p.raw_len and string.format(", %dB", p.raw_len) or ""
-      suffix = string.format(" [SUSPICIOUS: %s%s]", p.signature, len_s)
-    end
     if p.is_creator then
-      out[#out + 1] = string.format("%s[PrivateCreator %s] %s%s",
-          indent, p.tag, p.value, suffix)
+      out[#out + 1] = string.format("%s[PrivateCreator %s] %s",
+          indent, p.tag, p.value)
     elseif p.creator then
-      out[#out + 1] = string.format("%s[Private %s (%s)] %s%s",
-          indent, p.tag, p.creator, p.value, suffix)
+      out[#out + 1] = string.format("%s[Private %s (%s)] %s",
+          indent, p.tag, p.creator, p.value)
     else
-      out[#out + 1] = string.format("%s[Private %s] %s%s",
-          indent, p.tag, p.value, suffix)
+      out[#out + 1] = string.format("%s[Private %s] %s",
+          indent, p.tag, p.value)
     end
   end
   return out
@@ -535,149 +451,6 @@ function CfindSession:query(std_tags, level, max_results, min_tags, priv_tags)
 end
 
 -----------------------------------------------------------------------
--- C-GET RETRIEVAL & PAYLOAD INSPECTION
------------------------------------------------------------------------
-
-local function build_part10_header(sop_class, sop_instance, ts_uid)
-  local meta = dicom.explicit_elem(0x0002, 0x0001, "OB", "\x00\x01")
-      .. dicom.explicit_elem(0x0002, 0x0002, "UI", sop_class or "")
-      .. dicom.explicit_elem(0x0002, 0x0003, "UI", sop_instance or "")
-      .. dicom.explicit_elem(0x0002, 0x0010, "UI", ts_uid or TS.IMPLICIT_LE)
-      .. dicom.explicit_elem(0x0002, 0x0012, "UI", dicom.IMPL_CLASS_UID)
-      .. dicom.explicit_elem(0x0002, 0x0013, "SH", dicom.IMPL_VERSION)
-  return string.rep("\x00", 128) .. "DICM"
-      .. dicom.explicit_elem(0x0002, 0x0000, "UL", #meta) .. meta
-end
-
-local function do_cget(host, port, called_ae, calling_ae, get_sop,
-    storage_sops, query_tags, level, max_pdu, timeout_s, save_dir, tls)
-  local pcs = {{ abstract_syntax = get_sop, transfer_syntaxes = CFIND_TS }}
-  local roles = {}
-  local limit = math.min(#storage_sops, 127)
-  if #storage_sops > 127 then
-    stdnse.debug1("C-GET: capping storage SOPs at 127 (found %d)",
-        #storage_sops)
-  end
-  for i = 1, limit do
-    local sop = storage_sops[i]
-    pcs[#pcs + 1] = {
-      abstract_syntax = sop, transfer_syntaxes = CGET_STORE_TS,
-    }
-    roles[#roles + 1] = { uid = sop, scu = true, scp = true }
-  end
-
-  local ok, sock, pctxs, server_max_pdu = dicom.do_associate(
-      host, port, called_ae, calling_ae, pcs, max_pdu,
-      timeout_s, nil, roles, tls, DEFAULT_RETRIES)
-  if not ok then return 0, 0, {}, sock end
-
-  local pctx_id = pctxs[1] and pctxs[1].accepted and 1 or nil
-  if not pctx_id then
-    dicom.do_release(sock, 3)
-    return 0, 0, {}, "No accepted presentation context for C-GET"
-  end
-
-  local ts = dicom.get_accepted_ts(pctxs, pctx_id) or TS.EXPLICIT_LE
-  local eff_max = effective_max_pdu(server_max_pdu, max_pdu)
-  local sent_ok = dicom.send_dimse(sock, pctx_id,
-      dicom.build_cget_rq(1, get_sop),
-      dicom.build_cget_dataset(level, query_tags, ts), eff_max)
-  if not sent_ok then
-    dicom.do_abort(sock)
-    return 0, 0, {}, "Failed to send C-GET-RQ"
-  end
-
-  local saved, errors = 0, 0
-  local cget_alerts, seen_alerts = {}, {}
-  local carry, clean_end, peer_aborted = "", false, false
-  local clean_dir = save_dir:gsub("[/\\]+$", "")
-  if clean_dir == "" then clean_dir = "/" end
-
-  while true do
-    local pdu_type, cmd_elems, resp_ds, raw, sub_pctx_id
-    pdu_type, cmd_elems, resp_ds, raw, carry, sub_pctx_id =
-        dicom.recv_dimse(sock, timeout_s, carry)
-
-    if not pdu_type then
-      stdnse.debug1("C-GET recv error: %s", tostring(raw))
-      break
-    end
-    if pdu_type == dicom.PDU_CODES.ABORT then
-      stdnse.debug1("C-GET: received A-ABORT")
-      peer_aborted = true
-      break
-    end
-    if pdu_type ~= dicom.PDU_CODES.DATA then
-      stdnse.debug1("C-GET: unexpected PDU 0x%02X", pdu_type)
-      break
-    end
-
-    local cmd_field = cmd_elems and cmd_elems["0000,0100"]
-        and cmd_elems["0000,0100"].value or 0
-
-    if cmd_field == dicom.COMMAND_FIELD.C_STORE_RQ then
-      local sop_class = cmd_elems["0000,0002"]
-          and tostring(cmd_elems["0000,0002"].value):gsub("%z", ""):gsub("%s+$",
-              "") or ""
-      local sop_instance = cmd_elems["0000,1000"]
-          and tostring(cmd_elems["0000,1000"].value):gsub("%z", ""):gsub("%s+$",
-              "") or ""
-      if sop_instance == "" then sop_instance = dicom.generate_fake_uid() end
-      local msg_id_rsp = cmd_elems["0000,0110"]
-          and cmd_elems["0000,0110"].value or 1
-
-      local safe_name = sop_instance:gsub("[^%w%.%-_]", "_"):gsub("^%.+", "")
-      if safe_name == "" then safe_name = dicom.generate_fake_uid() end
-      local filename = safe_name .. ".dcm"
-      local filepath = (clean_dir == "/" and "/" or (clean_dir .. "/"))
-          .. filename
-      local store_ts = (sub_pctx_id
-          and dicom.get_accepted_ts(pctxs, sub_pctx_id)) or ts
-
-      if resp_ds and #resp_ds > 0 then
-        local ds_elems = dicom.parse_dataset(
-            resp_ds, store_ts, { skip_pixel_data = true })
-        record_payload_alerts(cget_alerts, seen_alerts, filename,
-            dicom.extract_payload_findings(ds_elems))
-      end
-
-      local file_data = (resp_ds and #resp_ds > 0)
-          and (build_part10_header(sop_class, sop_instance, store_ts)
-              .. resp_ds) or (resp_ds or "")
-      local wok, werr = dicom.write_file(filepath, file_data)
-      if wok then
-        saved = saved + 1
-        stdnse.debug1("C-GET: saved %s (%d bytes)", filename, #file_data)
-      else
-        errors = errors + 1
-        stdnse.debug1("C-GET: save failed: %s", tostring(werr))
-      end
-
-      dicom.send_dimse(sock, sub_pctx_id or pctx_id,
-          dicom.build_cstore_rsp(msg_id_rsp, sop_class, sop_instance),
-          nil, eff_max)
-    elseif cmd_field == dicom.COMMAND_FIELD.C_GET_RSP then
-      local st = cmd_elems["0000,0900"] and cmd_elems["0000,0900"].value
-          or 0xFFFF
-      if st ~= dicom.STATUS.PENDING and st ~= dicom.STATUS.PENDING_WARN then
-        stdnse.debug1("C-GET: final RSP status 0x%04X", st)
-        clean_end = true
-        break
-      end
-    end
-  end
-
-  if peer_aborted then
-    pcall(sock.close, sock)
-  elseif clean_end then
-    dicom.do_release(sock, 3)
-  else
-    dicom.do_abort(sock)
-  end
-  return saved, errors, cget_alerts
-end
-
------------------------------------------------------------------------
 -- MAIN ACTION
 -----------------------------------------------------------------------
 
@@ -687,17 +460,10 @@ action = function(host, port)
   local calling_ae = get_arg("calling_ae",
       stdnse.get_script_args("dicom.calling_aet") or "FINDSCU")
 
-  local save_dir = get_arg("save", nil)
-  if type(save_dir) == "string" then
-    save_dir = save_dir:match("^%s*(.-)%s*$")
-    if save_dir == "" then save_dir = nil end
-  else
-    save_dir = nil
-  end
   local priv_tags = build_private_query_tags(get_arg("private_tags", nil))
 
   local explicit_level = stdnse.get_script_args("dicom-cfind-ls.level")
-  local default_level = (save_dir or #priv_tags > 0) and "IMAGE" or "SERIES"
+  local default_level = (#priv_tags > 0) and "IMAGE" or "SERIES"
   local max_level = tostring(explicit_level or default_level):upper()
   if not VALID_LEVELS[max_level] then
     stdnse.debug1("Unknown level %q; defaulting to %s",
@@ -736,15 +502,13 @@ action = function(host, port)
   local max_subqueries = (verbose or debug_on)
       and VERBOSE_MAX_SUBQUERIES or DEFAULT_MAX_SUBQUERIES
 
-  local find_sop, get_sop
+  local find_sop
   if info_model == "patient" or max_level == "PATIENT" then
     info_model = "patient"
     find_sop = dicom.SOP_CLASS.PATIENT_ROOT_QR_FIND
-    get_sop  = dicom.SOP_CLASS.PATIENT_ROOT_QR_GET
   else
     info_model = "study"
     find_sop = dicom.SOP_CLASS.STUDY_ROOT_QR_FIND
-    get_sop  = dicom.SOP_CLASS.STUDY_ROOT_QR_GET
   end
 
   local run_ok, run_err, used_fallback, patients, patient_order,
@@ -800,8 +564,7 @@ action = function(host, port)
         return true
       end
 
-      local function ensure_patient(pid_raw, pname_raw, psex, pdob, ppriv,
-          pfind)
+      local function ensure_patient(pid_raw, pname_raw, psex, pdob, ppriv)
         local pid = first_nonempty(pid_raw, "UNKNOWN")
         local pname = first_nonempty(pname_raw, "UNKNOWN")
         local pkey = pid
@@ -816,7 +579,7 @@ action = function(host, port)
         if not pats[pkey] then
           pats[pkey] = {
             id = pid, name = pname, sex = psex or "", dob = pdob or "",
-            private_tags = ppriv or {}, findings = pfind or {}, studies = {},
+            private_tags = ppriv or {}, studies = {},
           }
           pat_order[#pat_order + 1] = pkey
         end
@@ -830,7 +593,6 @@ action = function(host, port)
           description  = s["0008,1030"] or "",
           modality     = first_nonempty(s["0008,0060"], s["0008,0061"]),
           private_tags = dicom.extract_private_tags(s),
-          findings     = dicom.extract_payload_findings(s),
           series       = {},
         }
         st_count = st_count + 1
@@ -852,8 +614,7 @@ action = function(host, port)
           for _, p in ipairs(rows) do
             ensure_patient(p["0010,0020"], p["0010,0010"],
                 p["0010,0040"], p["0010,0030"],
-                dicom.extract_private_tags(p),
-                dicom.extract_payload_findings(p))
+                dicom.extract_private_tags(p))
           end
           if max_level ~= "PATIENT" then
             for _, pkey in ipairs(pat_order) do
@@ -882,7 +643,6 @@ action = function(host, port)
               tostring(rows))
           info_model = "patient"
           find_sop = dicom.SOP_CLASS.PATIENT_ROOT_QR_FIND
-          get_sop  = dicom.SOP_CLASS.PATIENT_ROOT_QR_GET
           sess:drop(false)
           sess.find_sop = find_sop
           sess.skip_private = false
@@ -893,7 +653,7 @@ action = function(host, port)
         if fb then any_fallback = true end
         for _, s in ipairs(rows) do
           local pat = ensure_patient(s["0010,0020"], s["0010,0010"],
-              s["0010,0040"], s["0010,0030"], {}, {})
+              s["0010,0040"], s["0010,0030"], {})
           add_study(pat, s)
         end
         return true
@@ -937,7 +697,6 @@ action = function(host, port)
                     description  = sr["0008,103E"] or "",
                     number       = sr["0020,0011"] or "",
                     private_tags = dicom.extract_private_tags(sr),
-                    findings     = dicom.extract_payload_findings(sr),
                     instances    = {},
                     num_images   = rel_imgs,
                   }
@@ -983,7 +742,6 @@ action = function(host, port)
                       sop_instance = img["0008,0018"] or "",
                       number       = img["0020,0013"] or "",
                       private_tags = dicom.extract_private_tags(img),
-                      findings     = dicom.extract_payload_findings(img),
                     }
                     inst_count = inst_count + 1
                   end
@@ -1054,51 +812,6 @@ action = function(host, port)
     return out
   end
 
-  -- C-GET DOWNLOAD (if save option is set)
-  local saved_total = 0
-  local payload_alerts, seen_alerts = {}, {}
-
-  if save_dir and max_level == "IMAGE" and instance_count > 0 then
-    mkdir_p(save_dir)
-    local sop_set, storage_sops = {}, {}
-    for _, pkey in ipairs(patient_order) do
-      for _, study in ipairs(patients[pkey].studies) do
-        for _, series in ipairs(study.series) do
-          for _, inst in ipairs(series.instances) do
-            if inst.sop_class ~= "" and not sop_set[inst.sop_class] then
-              sop_set[inst.sop_class] = true
-              storage_sops[#storage_sops + 1] = inst.sop_class
-            end
-          end
-        end
-      end
-    end
-
-    dicom.with_host_lock(host, function()
-      for _, pkey in ipairs(patient_order) do
-        local pat = patients[pkey]
-        for _, study in ipairs(pat.studies) do
-          if study.uid ~= "" then
-            local get_tags = { tag(0x0020, 0x000D, "UI", study.uid) }
-            if info_model == "patient" and pat.id ~= "UNKNOWN" then
-              get_tags[#get_tags + 1] = tag(0x0010, 0x0020, "LO", pat.id)
-            end
-            local nsaved, _, alerts = do_cget(host, port, called_ae,
-                calling_ae, get_sop, storage_sops, get_tags, "STUDY", max_pdu,
-                timeout_s, save_dir, is_tls)
-            saved_total = saved_total + nsaved
-            for _, a in ipairs(alerts or {}) do
-              if not seen_alerts[a] then
-                seen_alerts[a] = true
-                payload_alerts[#payload_alerts + 1] = a
-              end
-            end
-          end
-        end
-      end
-    end)
-  end
-
   -- FORMAT STABLE XML TABLE + COMPACT TEXT OUTPUT
   local text_lines = {}
   local function add_kv(key, val)
@@ -1118,8 +831,6 @@ action = function(host, port)
   local lines = {}
   for _, pkey in ipairs(patient_order) do
     local p = patients[pkey]
-    record_payload_alerts(payload_alerts, seen_alerts,
-        "Patient " .. p.id, p.findings)
     local pline = string.format("[Patient] %s (ID: %s)", p.name, p.id)
     if p.sex ~= "" then pline = pline .. " " .. p.sex end
     if p.dob ~= "" then pline = pline .. " DOB:" .. p.dob end
@@ -1129,8 +840,6 @@ action = function(host, port)
     end
 
     for _, study in ipairs(p.studies) do
-      record_payload_alerts(payload_alerts, seen_alerts,
-          "Study " .. first_nonempty(study.uid, "?"), study.findings)
       local sline = string.format("  [Study] %s",
           study.date ~= "" and study.date or "no-date")
       if study.description ~= "" then
@@ -1146,8 +855,6 @@ action = function(host, port)
       end
 
       for _, series in ipairs(study.series) do
-        record_payload_alerts(payload_alerts, seen_alerts,
-            "Series " .. first_nonempty(series.uid, "?"), series.findings)
         local srline = string.format("    [Series] #%s %s",
             series.number ~= "" and series.number or "?", series.modality)
         if series.description ~= "" then
@@ -1165,9 +872,6 @@ action = function(host, port)
         end
 
         for ii, inst in ipairs(series.instances) do
-          record_payload_alerts(payload_alerts, seen_alerts,
-              "Instance " .. first_nonempty(inst.sop_instance, "?"),
-              inst.findings)
           local show_inst = debug_on or (verbose and ii <= 5)
               or #inst.private_tags > 0
           if show_inst then
@@ -1216,34 +920,7 @@ action = function(host, port)
         "Patient data accessible without user authentication "
         .. "(calling_ae='%s', called_ae='%s')", calling_ae, called_ae)
   end
-
-  -- WARNING is always a <table> in XML for schema stability; rendered as a
-  -- single line in text output when only auth_warn is present.
-  local warnings = { auth_warn }
-  local show_n = verbose and #payload_alerts or math.min(#payload_alerts, 10)
-  for i = 1, show_n do warnings[#warnings + 1] = payload_alerts[i] end
-  if #payload_alerts > show_n then
-    warnings[#warnings + 1] = string.format(
-        "... and %d more suspicious payloads (use -v for all)",
-        #payload_alerts - show_n)
-  end
-  out["WARNING"] = warnings
-  if #warnings == 1 then
-    text_lines[#text_lines + 1] = "  WARNING: " .. warnings[1]
-  else
-    text_lines[#text_lines + 1] = "  WARNING:"
-    for _, w in ipairs(warnings) do
-      text_lines[#text_lines + 1] = "    " .. w
-    end
-  end
-
-  if saved_total > 0 then
-    add_kv("Saved", string.format("%d instances to %s", saved_total, save_dir))
-  elseif save_dir and instance_count == 0 then
-    add_kv("Save", "No instances found to download")
-  elseif save_dir and max_level ~= "IMAGE" then
-    add_kv("Save", "Set level=IMAGE to enable C-GET download")
-  end
+  add_kv("WARNING", auth_warn)
 
   nmap.set_port_state(host, port, "open")
   port.version.name = is_tls and "dicom-tls" or "dicom"

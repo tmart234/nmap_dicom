@@ -765,115 +765,12 @@ function parse_command_set(cmd_bytes)
   return elements
 end
 
--- Weak-keyed cache mapping parsed dataset tables to private-tag and
--- EncapsulatedDocument metadata captured prior to hex truncation.
-local PAYLOAD_META_CACHE = setmetatable({}, { __mode = "k" })
-
-local MACHO_MAGICS = {
-  ["\xFE\xED\xFA\xCE"] = true,
-  ["\xCE\xFA\xED\xFE"] = true,
-  ["\xFE\xED\xFA\xCF"] = true,
-  ["\xCF\xFA\xED\xFE"] = true,
-}
-
-local ENCAP_TEXT_SOPS = {
-  ["1.2.840.10008.5.1.4.1.1.104.4"] = true,  -- Encapsulated OBJ
-  ["1.2.840.10008.5.1.4.1.1.104.5"] = true,  -- Encapsulated MTL
-}
-
 local function hex_preview(raw, max_bytes, total_len)
   local hex = {}
   local n = math.min(#raw, max_bytes or 32)
   for i = 1, n do hex[#hex + 1] = string.format("%02X", raw:byte(i)) end
   local len = total_len or #raw
   return "0x" .. table.concat(hex) .. (len > n and "..." or "")
-end
-
--- Inspect raw element bytes for embedded executable, archive, or script
--- magic headers (magic-only: never flags benign clinical binary blobs by
--- size alone).
-local function detect_payload_signature(head, ds_bytes, data_start, vlen,
-    allow_pdf)
-  if type(head) ~= "string" or #head < 2 then return nil end
-  local len = vlen or #head
-
-  if head:sub(1, 2) == "MZ" and len >= 64 and #head >= 64 then
-    local e_lfanew = string.unpack("<I4", head, 61)
-    local pe_ok = false
-    if e_lfanew >= 0x40 and e_lfanew + 4 <= len then
-      if ds_bytes and data_start then
-        local pe_off = data_start + e_lfanew
-        if pe_off + 3 <= #ds_bytes then
-          pe_ok = (ds_bytes:sub(pe_off, pe_off + 3) == "PE\0\0")
-        end
-      elseif e_lfanew + 4 <= #head then
-        pe_ok = (head:sub(e_lfanew + 1, e_lfanew + 4) == "PE\0\0")
-      end
-    end
-    if pe_ok then
-      return "Embedded PE executable (MZ/PE)", "magic"
-    elseif head:find("PE\0\0", 1, true)
-        or head:find("This program ", 1, true)
-        or (e_lfanew >= 0x40 and e_lfanew <= 0x100000
-            and (e_lfanew % 4) == 0) then
-      return "Embedded DOS/PE header (MZ)", "magic"
-    end
-  end
-
-  if #head >= 4 then
-    local m4 = head:sub(1, 4)
-    if m4 == "\x7fELF" then
-      return "ELF executable", "magic"
-    elseif MACHO_MAGICS[m4] then
-      return "Mach-O executable", "magic"
-    elseif m4 == "\xCA\xFE\xBA\xBE" and #head >= 8 then
-      local nfat = string.unpack(">I4", head, 5)
-      if nfat >= 1 and nfat <= 20 then
-        return "Mach-O universal binary", "magic"
-      end
-    elseif m4 == "PK\x03\x04" then
-      return "ZIP/JAR archive", "magic"
-    elseif not allow_pdf and #head >= 5 and head:sub(1, 5) == "%PDF-" then
-      return "PDF document", "magic"
-    end
-  end
-
-  if head:sub(1, 2) == "#!" and head:match("^#!%s*/[%w%._%-/]+") then
-    return "script (shebang)", "magic"
-  end
-
-  return nil
-end
-
--- Inspect EncapsulatedDocument (0042,0011): always flag embedded executables,
--- archives, or scripts, and flag payloads that are not standard clinical
--- PDF, CDA XML, STL, or OBJ/MTL documents.
-local function check_encapsulated_doc(head, ds_bytes, data_start, vlen,
-    sop_uid)
-  local sig, skind = detect_payload_signature(
-      head, ds_bytes, data_start, vlen, true)
-  if sig then return sig, skind end
-
-  -- Legitimate Encapsulated PDF
-  if head:match("^%s*%%PDF%-") then return nil end
-  -- Legitimate Encapsulated CDA (XML, optional UTF-8 BOM)
-  local xml_head = head:gsub("^\xEF\xBB\xBF", "")
-  if xml_head:match("^%s*<%?xml")
-      or xml_head:match("^%s*<ClinicalDocument") then
-    return nil
-  end
-  -- Legitimate Encapsulated STL (ASCII or 84 + 50*N binary)
-  if head:match("^solid%s") then return nil end
-  if vlen >= 84 and #head >= 84 then
-    local tri = string.unpack("<I4", head, 81)
-    if 84 + tri * 50 == vlen then return nil end
-  end
-  -- Legitimate Encapsulated OBJ / MTL text
-  if sop_uid and ENCAP_TEXT_SOPS[sop_uid]
-      and not head:find("[^\32-\126\r\n\t%z]") then
-    return nil
-  end
-  return "Unexpected non-PDF/CDA/STL EncapsulatedDocument payload", "unexpected"
 end
 
 -- Format a raw element value as a clean string. Standard (even-group) tags
@@ -976,14 +873,11 @@ local function skip_undef_seq(ds_bytes, pos, seq_implicit, endian)
 end
 
 -- Shared DICOM dataset walker supporting Implicit VR LE and Explicit VR LE/BE.
--- Pass opts.skip_pixel_data = true to skip group 7FE0 in O(1) without copying.
-local function walk_dataset(ds_bytes, implicit, endian, opts)
+local function walk_dataset(ds_bytes, implicit, endian)
   local e = (not implicit and endian == ">") and ">" or "<"
   local i2_fmt = e .. "I2"
   local i4_fmt = e .. "I4"
-  local skip_px = opts and opts.skip_pixel_data
   local elements = {}
-  local meta = {}
   local pos = 1
 
   while pos + 3 <= #ds_bytes do
@@ -1026,71 +920,38 @@ local function walk_dataset(ds_bytes, implicit, endian, opts)
       pos = skip_undef_seq(ds_bytes, data_start, implicit or (vr == "UN"), e)
     else
       if data_start + vlen - 1 > #ds_bytes then break end
-      if skip_px and group == 0x7FE0 then
-        pos = data_start + vlen
+      local key = string.format("%04X,%04X", group, elem)
+      if is_private_tag(group) then
+        local head_len = math.min(vlen, 256)
+        local head = ds_bytes:sub(data_start, data_start + head_len - 1)
+        elements[key] = format_elem_value(head, vr, group, e, vlen)
       else
-        local key = string.format("%04X,%04X", group, elem)
-        local is_priv = is_private_tag(group)
-        local is_encap = (group == 0x0042 and elem == 0x0011)
-        if is_priv or is_encap then
-          local head_len = math.min(vlen, 4096)
-          local head = ds_bytes:sub(data_start, data_start + head_len - 1)
-          if vlen > 0 then
-            local sig, skind, label
-            if is_priv then
-              sig, skind = detect_payload_signature(
-                  head, ds_bytes, data_start, vlen, false)
-            else
-              sig, skind = check_encapsulated_doc(
-                  head, ds_bytes, data_start, vlen, elements["0008,0016"])
-              label = "EncapsulatedDocument"
-            end
-            if is_priv or sig then
-              meta[key] = {
-                raw_len   = vlen,
-                vr        = vr,
-                signature = sig,
-                sig_kind  = skind,
-                label     = label,
-              }
-            end
-          end
-          elements[key] = is_priv
-              and format_elem_value(head, vr, group, e, vlen)
-              or hex_preview(head, 32, vlen)
-        else
-          local raw = ds_bytes:sub(data_start, data_start + vlen - 1)
-          elements[key] = raw:gsub("%z", ""):gsub("%s+$", "")
-        end
-        pos = data_start + vlen
+        local raw = ds_bytes:sub(data_start, data_start + vlen - 1)
+        elements[key] = raw:gsub("%z", ""):gsub("%s+$", "")
       end
+      pos = data_start + vlen
     end
 
     ::continue::
   end
 
-  PAYLOAD_META_CACHE[elements] = meta
-  return elements, meta
+  return elements
 end
 
 --- Parse Implicit VR LE dataset bytes into a tag -> string table.
 -- @param ds_bytes Raw dataset bytes
--- @param opts     Optional table ({ skip_pixel_data = true })
--- @return elements ({ "GGGG,EEEE" -> cleaned_string }),
---         meta ({ "GGGG,EEEE" -> {raw_len, vr, signature, sig_kind} })
-function parse_dataset_implicit(ds_bytes, opts)
-  return walk_dataset(ds_bytes, true, "<", opts)
+-- @return Table mapping "GGGG,EEEE" to cleaned value strings
+function parse_dataset_implicit(ds_bytes)
+  return walk_dataset(ds_bytes, true, "<")
 end
 
 --- Parse Explicit VR dataset bytes into a tag -> string table.
 -- Supports both Little Endian (default) and Big Endian (endian=">").
 -- @param ds_bytes Raw dataset bytes
 -- @param endian   Optional byte order: "<" (default, LE) or ">" (BE)
--- @param opts     Optional table ({ skip_pixel_data = true })
--- @return elements ({ "GGGG,EEEE" -> cleaned_string }),
---         meta ({ "GGGG,EEEE" -> {raw_len, vr, signature, sig_kind} })
-function parse_dataset_explicit(ds_bytes, endian, opts)
-  return walk_dataset(ds_bytes, false, (endian == ">") and ">" or "<", opts)
+-- @return Table mapping "GGGG,EEEE" to cleaned value strings
+function parse_dataset_explicit(ds_bytes, endian)
+  return walk_dataset(ds_bytes, false, (endian == ">") and ">" or "<")
 end
 
 --- Parse a user-supplied tag list into {group, elem, vr, value} entries.
@@ -1144,32 +1005,24 @@ end
 
 --- Extract Private Tags (odd groups, PS3.5 section 7.8) from a parsed dataset.
 -- Resolves each private element (gggg,xxee) against its Private Creator
--- (gggg,00xx) and preserves raw byte length and magic payload signatures.
+-- (gggg,00xx).
 -- @param ds_elems Table { "GGGG,EEEE" -> value_string } from parse_dataset
--- @param meta_map Optional metadata table returned by parse_dataset
--- @return Sorted list of { tag, creator, is_creator, value, raw_len, vr,
---         signature, sig_kind }
-function extract_private_tags(ds_elems, meta_map)
+-- @return Sorted list of { tag, creator, is_creator, value }
+function extract_private_tags(ds_elems)
   local list = {}
   if type(ds_elems) ~= "table" then return list end
-  local mmap = meta_map or PAYLOAD_META_CACHE[ds_elems]
   for key, val in pairs(ds_elems) do
     local g_hex, e_hex = key:match("^([%x][%x][%x][%x]),([%x][%x][%x][%x])$")
     if g_hex and e_hex then
       local grp, elem = tonumber(g_hex, 16), tonumber(e_hex, 16)
       if is_private_tag(grp) and val ~= "" then
         local is_creator = (elem >= 0x0010 and elem <= 0x00FF)
-        local m = mmap and mmap[key]
         list[#list + 1] = {
           tag        = key,
           creator    = not is_creator
               and resolve_private_creator(ds_elems, grp, elem) or nil,
           is_creator = is_creator,
           value      = val,
-          raw_len    = m and m.raw_len or nil,
-          vr         = m and m.vr or nil,
-          signature  = m and m.signature or nil,
-          sig_kind   = m and m.sig_kind or nil,
         }
       end
     end
@@ -1178,68 +1031,30 @@ function extract_private_tags(ds_elems, meta_map)
   return list
 end
 
---- Extract suspicious payload findings (private tags and EncapsulatedDocument)
--- captured during parse_dataset().
--- @param ds_elems Table returned by parse_dataset
--- @param meta_map Optional metadata table returned by parse_dataset
--- @return Sorted list of { tag, creator, vr, raw_len, signature, sig_kind,
---         preview }
-function extract_payload_findings(ds_elems, meta_map)
-  local findings = {}
-  if type(ds_elems) ~= "table" then return findings end
-  local mmap = meta_map or PAYLOAD_META_CACHE[ds_elems]
-  if not mmap then return findings end
-  for key, m in pairs(mmap) do
-    if m.signature then
-      local creator = m.label
-      if not creator then
-        local g_hex, e_hex =
-            key:match("^([%x][%x][%x][%x]),([%x][%x][%x][%x])$")
-        if g_hex and e_hex then
-          creator = resolve_private_creator(
-              ds_elems, tonumber(g_hex, 16), tonumber(e_hex, 16))
-        end
-      end
-      findings[#findings + 1] = {
-        tag       = key,
-        creator   = creator,
-        vr        = m.vr,
-        raw_len   = m.raw_len,
-        signature = m.signature,
-        sig_kind  = m.sig_kind,
-        preview   = ds_elems[key],
-      }
-    end
-  end
-  table.sort(findings, function(a, b) return a.tag < b.tag end)
-  return findings
-end
-
 --- Parse a dataset using the appropriate decoder for the transfer syntax.
 -- Handles Implicit VR LE, Explicit VR LE, and Explicit VR BE, with heuristic
 -- fallback to Implicit VR LE when Explicit VR bytes are not a valid VR.
 -- @param ds_bytes        Raw dataset bytes
 -- @param transfer_syntax Transfer syntax UID
--- @param opts            Optional table ({ skip_pixel_data = true })
--- @return elements ({ "GGGG,EEEE" -> cleaned_string }), meta
-function parse_dataset(ds_bytes, transfer_syntax, opts)
-  if not ds_bytes or #ds_bytes == 0 then return {}, {} end
+-- @return Table mapping "GGGG,EEEE" to cleaned value strings
+function parse_dataset(ds_bytes, transfer_syntax)
+  if not ds_bytes or #ds_bytes == 0 then return {} end
   if transfer_syntax == TRANSFER_SYNTAX.IMPLICIT_LE then
-    return parse_dataset_implicit(ds_bytes, opts)
+    return parse_dataset_implicit(ds_bytes)
   end
   local endian = (transfer_syntax == TRANSFER_SYNTAX.EXPLICIT_BE) and ">" or "<"
   if #ds_bytes >= 6 then
     local vr = ds_bytes:sub(5, 6)
     if KNOWN_VRS[vr] then
-      return parse_dataset_explicit(ds_bytes, endian, opts)
+      return parse_dataset_explicit(ds_bytes, endian)
     else
       local b5, b6 = string.byte(ds_bytes, 5, 6)
       stdnse.debug1("DICOM: Expected Explicit VR but VR bytes 0x%02X%02X" ..
                     " invalid; falling back to Implicit", b5, b6)
-      return parse_dataset_implicit(ds_bytes, opts)
+      return parse_dataset_implicit(ds_bytes)
     end
   end
-  return parse_dataset_explicit(ds_bytes, endian, opts)
+  return parse_dataset_explicit(ds_bytes, endian)
 end
 
 -----------------------------------------------------------------------
@@ -2739,9 +2554,6 @@ do
       test_suite:add_test(
           unittest.equal(priv[2] and priv[2].value, "512"),
           "private US value")
-      test_suite:add_test(
-          unittest.equal(priv[2] and priv[2].raw_len, 2),
-          "private raw_len preserved")
     end
   end
   local ow_raw = explicit_elem(0x7FE0, 0x0010, "OW", "\x01\x02\x03")
@@ -2824,102 +2636,7 @@ do
   end
 end
 
--- 6. Magic-only payload detection (private tags + EncapsulatedDocument)
-do
-  local pe_blob = "MZ" .. string.rep("\x00", 58)
-      .. string.pack("<I4", 0x80) .. string.rep("\x00", 0x80 - 64)
-      .. "PE\0\0" .. string.rep("\x00", 60)
-  local sig, kind = detect_payload_signature(pe_blob)
-  test_suite:add_test(unittest.equal(kind, "magic"), "detect PE magic kind")
-  test_suite:add_test(
-      unittest.equal(sig, "Embedded PE executable (MZ/PE)"),
-      "accurate PE wording without CVE-2019-11687 misattribution")
-  test_suite:add_test(
-      unittest.equal(detect_payload_signature("\x7fELF\x02\x01\x01\x00"),
-          "ELF executable"), "detect ELF")
-  test_suite:add_test(
-      unittest.equal(detect_payload_signature("\xCF\xFA\xED\xFE\x07\x00"),
-          "Mach-O executable"), "detect Mach-O")
-  test_suite:add_test(
-      unittest.equal(detect_payload_signature("PK\x03\x04\x14\x00"),
-          "ZIP/JAR archive"), "detect ZIP/JAR")
-  test_suite:add_test(
-      unittest.equal(detect_payload_signature("%PDF-1.7\n"),
-          "PDF document"), "detect PDF in private tag")
-  test_suite:add_test(
-      unittest.equal(detect_payload_signature("#!/bin/sh\nid\n"),
-          "script (shebang)"), "detect shebang")
-
-  -- Negative cases: large benign clinical blob, MZ ASCII, TIFF header
-  test_suite:add_test(
-      unittest.is_nil(detect_payload_signature(string.rep("\xAB", 5120))),
-      "no false positive on 5KB benign binary private tag")
-  test_suite:add_test(
-      unittest.is_nil(detect_payload_signature(
-          "MZ_SCANNER_PROTOCOL_VERSION_1_0_" .. string.rep("A", 48))),
-      "no false positive on MZ ASCII text")
-  test_suite:add_test(
-      unittest.is_nil(detect_payload_signature("II*\x00\x08\x00")),
-      "no false positive on TIFF header")
-
-  -- Unified walker with skip_pixel_data + extract_payload_findings
-  local evil_ds = explicit_elem(0x0008, 0x0060, "CS", "CT")
-      .. explicit_elem(0x0009, 0x0010, "LO", "EVIL_VENDOR")
-      .. explicit_elem(0x0009, 0x1010, "OB", pe_blob)
-      .. explicit_elem(0x0009, 0x1020, "OB", string.rep("\xAB", 5120))
-      .. explicit_elem(0x7FE0, 0x0010, "OW", string.rep("\x00", 8192))
-  local parsed = parse_dataset(evil_ds, TRANSFER_SYNTAX.EXPLICIT_LE,
-      { skip_pixel_data = true })
-  test_suite:add_test(
-      unittest.is_nil(parsed["7FE0,0010"]),
-      "skip_pixel_data skips 7FE0,0010")
-  local findings = extract_payload_findings(parsed)
-  test_suite:add_test(
-      unittest.equal(#findings, 1),
-      "magic-only findings ignores 5KB benign private blob")
-  test_suite:add_test(
-      unittest.equal(findings[1] and findings[1].tag, "0009,1010"),
-      "extract_payload_findings tag")
-  test_suite:add_test(
-      unittest.equal(findings[1] and findings[1].creator, "EVIL_VENDOR"),
-      "extract_payload_findings creator")
-
-  -- EncapsulatedDocument (0042,0011): valid PDF/CDA/STL clean; PE/junk flagged
-  local pdf_ds = explicit_elem(0x0042, 0x0011, "OB", "%PDF-1.7\n%%EOF\n")
-  test_suite:add_test(
-      unittest.equal(#extract_payload_findings(
-          parse_dataset(pdf_ds, TRANSFER_SYNTAX.EXPLICIT_LE)), 0),
-      "EncapsulatedDocument valid PDF clean")
-  local cda_ds = explicit_elem(0x0042, 0x0011, "OB",
-      "<?xml version=\"1.0\"?><ClinicalDocument/>")
-  test_suite:add_test(
-      unittest.equal(#extract_payload_findings(
-          parse_dataset(cda_ds, TRANSFER_SYNTAX.EXPLICIT_LE)), 0),
-      "EncapsulatedDocument valid CDA clean")
-  local stl_bin = string.rep("\x00", 80) .. string.pack("<I4", 1)
-      .. string.rep("\x00", 50)
-  local stl_ds = explicit_elem(0x0042, 0x0011, "OB", stl_bin)
-  test_suite:add_test(
-      unittest.equal(#extract_payload_findings(
-          parse_dataset(stl_ds, TRANSFER_SYNTAX.EXPLICIT_LE)), 0),
-      "EncapsulatedDocument valid binary STL clean")
-  local bad_encap = explicit_elem(0x0042, 0x0011, "OB", pe_blob)
-  local ef = extract_payload_findings(
-      parse_dataset(bad_encap, TRANSFER_SYNTAX.EXPLICIT_LE))
-  test_suite:add_test(
-      unittest.equal(#ef, 1), "EncapsulatedDocument PE flagged")
-  test_suite:add_test(
-      unittest.equal(ef[1] and ef[1].creator, "EncapsulatedDocument"),
-      "EncapsulatedDocument label")
-  local junk_encap = explicit_elem(0x0042, 0x0011, "OB", "\xDE\xAD\xBE\xEF")
-  local jf = extract_payload_findings(
-      parse_dataset(junk_encap, TRANSFER_SYNTAX.EXPLICIT_LE))
-  test_suite:add_test(
-      unittest.equal(jf[1] and jf[1].sig_kind, "unexpected"),
-      "EncapsulatedDocument unexpected non-PDF/CDA/STL flagged")
-end
-
--- 7. tls_enabled() port 2762 / dicom-tls detection & reentrant with_host_lock
+-- 6. tls_enabled() port 2762 / dicom-tls detection & reentrant with_host_lock
 do
   test_suite:add_test(
       unittest.is_true(tls_enabled({ number = 2762 })),

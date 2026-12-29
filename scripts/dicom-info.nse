@@ -575,7 +575,7 @@ local function cert_findings(cert, out)
 end
 
 -- Single deduplicated Security list derived from the association alone.
-local function security_lines(services, called_aet, info, qr_aet_reject)
+local function security_lines(services, called_aet, info, aet_reject)
   local lines = {}
   if info.tls then
     lines[#lines + 1] = "DICOM over TLS (no mutual TLS / client cert)"
@@ -584,12 +584,24 @@ local function security_lines(services, called_aet, info, qr_aet_reject)
     lines[#lines + 1] = "Plaintext transport (no TLS)"
   end
 
-  if qr_aet_reject then
-    local field = (qr_aet_reject.reason == 3) and "Calling-AET"
-        or (qr_aet_reject.reason == 7) and "Called-AET" or "AE-title"
-    lines[#lines + 1] = string.format(
-      "Partial AE-title restriction (Q/R + MWL enforced %s; "
-      .. "Verification/Storage open)", field)
+  if aet_reject then
+    if next(aet_reject.gated) then
+      local field = (aet_reject.reason == 3) and "Calling-AET"
+          or (aet_reject.reason == 7) and "Called-AET" or "AE-title"
+      local gated_label = aet_reject.gated.storage
+          and "non-Verification services" or "Q/R + MWL"
+      local open_labels = {}
+      for _, spec in ipairs(SERVICE_ORDER) do
+        if services[spec.key] and services[spec.key].accepted then
+          open_labels[#open_labels + 1] = spec.label
+        end
+      end
+      local open_str = (#open_labels > 0)
+          and (table.concat(open_labels, "/") .. " open") or "none open"
+      lines[#lines + 1] = string.format(
+          "Partial AE-title restriction (%s enforced %s; %s)",
+          gated_label, field, open_str)
+    end
   elseif not called_aet or called_aet == "" or called_aet == "ANY-SCP" then
     lines[#lines + 1] = "No called-AET restriction (ANY-SCP accepted)"
   end
@@ -636,11 +648,6 @@ local function mark_dicom_service(host, port, tls, confirmed)
   nmap.set_port_version(host, port)
 end
 
-local function is_qr_uid(uid)
-  local svc = classify(uid)
-  return svc == "qr" or svc == "modality_worklist"
-end
-
 local function is_aet_reject(err)
   return type(err) == "table" and err.source == 1
       and (err.reason == 3 or err.reason == 7)
@@ -653,16 +660,23 @@ local function merge_opts(base, extra)
   return out
 end
 
--- Re-probe non-Q/R contexts when an SCP enforces an AE-title allowlist only
--- on Query/Retrieve + Modality Worklist.
-local function retry_without_qr(host, port, calling_ae, called_ae, pcs,
-    pc_results, info, initial_err, opts)
-  local non_qr_pcs, non_qr_idx, qr_count = {}, {}, 0
+local VERIFICATION_CANARY = {
+  { abstract_syntax = dicom.SOP_CLASS.VERIFICATION,
+    transfer_syntaxes = TS_CMD },
+}
+
+-- Probe with a ~200 B Verification canary first on AET reject (stopping at
+-- 2 associations on global allowlists), then retry non-Q/R contexts and fall
+-- back to the canary result for Echo-only SCPs (<= 3 associations total).
+local function retry_aet_gated(host, port, calling_ae, called_ae, pcs,
+    pc_results, info, initial_err, opts, canary)
+  if #pcs <= 1 then return false end
+  local non_qr_pcs, non_qr_idx, qr_count, verify_idx = {}, {}, 0, nil
   for i, pc in ipairs(pcs) do
-    local answered = pc_results and pc_results[i]
-        and pc_results[i].result ~= nil
-    if not answered then
-      if is_qr_uid(pc.abstract_syntax) then
+    if not (pc_results and pc_results[i] and pc_results[i].result ~= nil) then
+      local svc = classify(pc.abstract_syntax)
+      if svc == "verification" and not verify_idx then verify_idx = i end
+      if svc == "qr" or svc == "modality_worklist" then
         qr_count = qr_count + 1
       else
         non_qr_pcs[#non_qr_pcs + 1] = pc
@@ -670,13 +684,31 @@ local function retry_without_qr(host, port, calling_ae, called_ae, pcs,
       end
     end
   end
-  if qr_count == 0 or #non_qr_pcs == 0 then return false end
+  if #non_qr_pcs == 0 then return false end
 
-  stdnse.debug1(
-      "Q/R AET reject suspected; retrying %d non-Q/R contexts", #non_qr_pcs)
-  local ok2, _, sub_results, sub_info = dicom.associate_extended(
-      host, port, calling_ae, called_ae, non_qr_pcs, opts)
-  if not ok2 then return false end
+  local extra_assocs = 0
+  if not info then
+    if not canary then
+      local cok, _, cresults, cinfo = dicom.associate_extended(
+          host, port, calling_ae, called_ae, VERIFICATION_CANARY, opts)
+      if not cok then return false end
+      canary, extra_assocs = { results = cresults, info = cinfo }, 1
+    end
+    if not verify_idx then return false end
+  elseif qr_count == 0 then
+    return false
+  end
+
+  local ok2, err2, sub_results, sub_info = false, nil, nil, nil
+  if qr_count > 0 and (#non_qr_pcs > 1 or info) then
+    stdnse.debug1(
+        "Partial AET gate suspected; retrying %d non-Q/R contexts", #non_qr_pcs)
+    ok2, err2, sub_results, sub_info = dicom.associate_extended(
+        host, port, calling_ae, called_ae, non_qr_pcs, opts)
+    if not ok2 then extra_assocs = extra_assocs + 1 end
+  end
+
+  if not ok2 and not canary then return false end
 
   pc_results = pc_results or {}
   for i, pc in ipairs(pcs) do
@@ -685,33 +717,55 @@ local function retry_without_qr(host, port, calling_ae, called_ae, pcs,
       transfer_syntaxes = pc.transfer_syntaxes,
     }
   end
-  for k, orig_i in ipairs(non_qr_idx) do
-    pc_results[orig_i] = sub_results[k]
-  end
-  if info then
-    info.associations = info.associations + 1 + sub_info.associations
-    info.associations_planned = info.associations
-        + (sub_info.associations_planned - sub_info.associations)
-    info.errors = sub_info.errors
+
+  local non_aet_fallback = false
+  if ok2 then
+    for k, orig_i in ipairs(non_qr_idx) do
+      pc_results[orig_i] = sub_results[k]
+    end
+    if info then
+      info.associations = info.associations + 1 + sub_info.associations
+      info.associations_planned = info.associations
+          + (sub_info.associations_planned - sub_info.associations)
+      info.errors = sub_info.errors
+    else
+      sub_info.associations = 1 + extra_assocs + sub_info.associations
+      sub_info.associations_planned =
+          1 + extra_assocs + sub_info.associations_planned
+      info = sub_info
+    end
   else
-    sub_info.associations = 1 + sub_info.associations
-    sub_info.associations_planned = 1 + sub_info.associations_planned
-    info = sub_info
+    -- Non-Q/R retry also rejected (Echo-only SCP): keep Verification canary.
+    stdnse.debug1("Non-Q/R retry failed; keeping Verification canary")
+    pc_results[verify_idx] = canary.results[1]
+    info = canary.info
+    info.associations = 1 + extra_assocs
+    info.associations_planned = 1 + extra_assocs
+    if err2 and not is_aet_reject(err2) then
+      non_aet_fallback = true
+      local emsg = type(err2) == "table"
+          and (err2.reason_text or err2.err or "rejected") or tostring(err2)
+      info.errors = { "non-Q/R retry failed: " .. emsg }
+    end
+  end
+
+  local gated = {}
+  if not non_aet_fallback then
+    for i, pc in ipairs(pcs) do
+      if pc_results[i].result == nil then
+        local svc = classify(pc.abstract_syntax)
+        if svc then gated[svc] = true end
+      end
+    end
   end
   local rj = {
-    source      = initial_err and initial_err.source or 1,
     reason      = initial_err and initial_err.reason or 3,
     reason_text = initial_err and initial_err.reason_text
         or "calling-AE-title-not-recognized",
-    count       = qr_count,
+    gated       = gated,
   }
   return true, pc_results, info, rj
 end
-
-local VERIFICATION_CANARY = {
-  { abstract_syntax = dicom.SOP_CLASS.VERIFICATION,
-    transfer_syntaxes = TS_CMD },
-}
 
 -- Step down to 4 KB / 16-PC batches if a fragile legacy SCP aborts, resets,
 -- or rejects a multi-KB proposal while still accepting a Verification canary.
@@ -726,8 +780,9 @@ local function retry_fragile(host, port, calling_ae, called_ae, err, opts)
   end
   if not eligible then return false end
 
-  local cok = dicom.associate_extended(host, port, calling_ae, called_ae,
-      VERIFICATION_CANARY, merge_opts(opts, { no_cache = true }))
+  local cok, _, cresults, cinfo = dicom.associate_extended(host, port,
+      calling_ae, called_ae, VERIFICATION_CANARY,
+      merge_opts(opts, { no_cache = true }))
   if not cok then return false end
 
   stdnse.debug1("Verification canary succeeded; stepping down to fragile")
@@ -735,15 +790,16 @@ local function retry_fragile(host, port, calling_ae, called_ae, err, opts)
   local fopts = merge_opts(opts, { max_pcs = 16, max_rq_bytes = 4096 })
   local bok, berr, bresults, binfo = dicom.associate_extended(
       host, port, calling_ae, called_ae, bpcs, fopts)
-  local qr_rj = nil
+  local aet_rj = nil
   if not bok and is_aet_reject(berr) then
-    bok, bresults, binfo, qr_rj = retry_without_qr(
-        host, port, calling_ae, called_ae, bpcs, nil, nil, berr, fopts)
+    bok, bresults, binfo, aet_rj = retry_aet_gated(host, port, calling_ae,
+        called_ae, bpcs, nil, nil, berr, fopts,
+        { results = cresults, info = cinfo })
   end
   if not bok then return false end
   binfo.associations = binfo.associations + 2
   binfo.associations_planned = binfo.associations_planned + 2
-  return true, bpcs, bentries, bresults, binfo, qr_rj
+  return true, bpcs, bentries, bresults, binfo, aet_rj
 end
 
 -- Format human-readable output matching stdnse.output_table() indentation
@@ -800,52 +856,40 @@ action = function(host, port)
   local active_opts = base_opts
   local ok, err, pc_results, info = dicom.associate_extended(
       host, port, calling_ae, called_ae, pcs, active_opts)
-  local qr_aet_reject, downgraded_from = nil, nil
+  local aet_reject, downgraded_from = nil, nil
+
+  -- Auto-upgrade to TLS if plaintext received a TLS alert/handshake record.
+  local allow_fragile = (probe ~= "basic")
+  if not ok and type(err) ~= "table" and not is_tls
+      and stdnse.get_script_args("dicom.tls") == nil
+      and info and (info.pdu_type == 21 or info.pdu_type == 22) then
+    local tls_opts = merge_opts(base_opts, { tls = true })
+    local tok, terr, tresults, tinfo = dicom.associate_extended(
+        host, port, calling_ae, called_ae, pcs, tls_opts)
+    if tok then
+      ok, pc_results, info, is_tls, active_opts =
+          true, tresults, tinfo, true, tls_opts
+    elseif type(terr) == "table" or (tinfo and tinfo.mtls)
+        or (allow_fragile and tostring(terr or ""):find("A%-ABORT")) then
+      err, info, is_tls, active_opts = terr, tinfo, true, tls_opts
+      allow_fragile = allow_fragile
+          and (tostring(terr or ""):find("A%-ABORT") ~= nil)
+    end
+  end
 
   if not ok then
     if is_aet_reject(err) then
-      local recovered
-      recovered, pc_results, info, qr_aet_reject = retry_without_qr(
+      local recovered, r_res, r_info, r_rj = retry_aet_gated(
           host, port, calling_ae, called_ae, pcs, nil, nil, err, active_opts)
-      if recovered then ok = true end
-    elseif type(err) ~= "table" and not is_tls
-        and stdnse.get_script_args("dicom.tls") == nil
-        and info and (info.pdu_type == 21 or info.pdu_type == 22) then
-      -- Peer replied to plaintext with a TLS alert/handshake record.
-      local tls_opts = merge_opts(base_opts, { tls = true })
-      local tok, terr, tresults, tinfo = dicom.associate_extended(
-          host, port, calling_ae, called_ae, pcs, tls_opts)
-      if tok then
-        ok, pc_results, info, is_tls, active_opts =
-            true, tresults, tinfo, true, tls_opts
-      elseif is_aet_reject(terr) then
-        local trec, tr2, ti2, trj = retry_without_qr(
-            host, port, calling_ae, called_ae, pcs, nil, nil, terr, tls_opts)
-        if trec then
-          ok, pc_results, info, qr_aet_reject, is_tls, active_opts =
-              true, tr2, ti2, trj, true, tls_opts
-        else
-          err, info, is_tls, active_opts = terr, tinfo, true, tls_opts
-        end
-      elseif type(terr) == "table" or (tinfo and tinfo.mtls) then
-        err, info, is_tls, active_opts = terr, tinfo, true, tls_opts
-      elseif probe ~= "basic" and tostring(terr or ""):find("A%-ABORT") then
-        local frec, fpcs, fentries, fresults, finfo, frj = retry_fragile(
-            host, port, calling_ae, called_ae, terr, tls_opts)
-        if frec then
-          ok, is_tls, active_opts = true, true, tls_opts
-          downgraded_from = probe
-          probe, pcs, entries, pc_results, info, qr_aet_reject =
-              "fragile", fpcs, fentries, fresults, finfo, frj
-        end
+      if recovered then
+        ok, pc_results, info, aet_reject = true, r_res, r_info, r_rj
       end
-    elseif probe ~= "basic" then
+    elseif allow_fragile then
       local recovered, bpcs, bentries, bresults, binfo, brj = retry_fragile(
           host, port, calling_ae, called_ae, err, active_opts)
       if recovered then
-        ok = true
-        downgraded_from = probe
-        probe, pcs, entries, pc_results, info, qr_aet_reject =
+        ok, downgraded_from = true, probe
+        probe, pcs, entries, pc_results, info, aet_reject =
             "fragile", bpcs, bentries, bresults, binfo, brj
       end
     end
@@ -856,15 +900,14 @@ action = function(host, port)
     for _, msg in ipairs(info.errors) do
       if msg:find("AE%-title%-not%-recognized") then
         local rj = {
-          source = 1,
           reason = msg:find("calling%-AE%-title%-not%-recognized") and 3 or 7,
           reason_text = msg:match("([%w-]+%-AE%-title%-not%-recognized)"),
         }
-        local recovered, new_results, new_info, new_rj = retry_without_qr(
+        local recovered, new_results, new_info, new_rj = retry_aet_gated(
             host, port, calling_ae, called_ae, pcs, pc_results, info, rj,
             active_opts)
         if recovered then
-          pc_results, info, qr_aet_reject = new_results, new_info, new_rj
+          pc_results, info, aet_reject = new_results, new_info, new_rj
         end
         break
       end
@@ -1042,20 +1085,17 @@ action = function(host, port)
 
   local services = summarize_services(pc_results, entries)
   local svc_out, svc_lines = stdnse.output_table(), {}
-  local qr_aet_arg = qr_aet_reject and (
-      (qr_aet_reject.reason == 7) and "dicom.called_aet"
-      or (qr_aet_reject.reason == 3) and "dicom.calling_aet"
+  local aet_arg = aet_reject and (
+      (aet_reject.reason == 7) and "dicom.called_aet"
+      or (aet_reject.reason == 3) and "dicom.calling_aet"
       or "dicom.called_aet / dicom.calling_aet")
   for _, spec in ipairs(SERVICE_ORDER) do
     local s = services[spec.key]
     local val
-    if qr_aet_reject and spec.key == "qr" and not s then
+    local is_gated = aet_reject and aet_reject.gated[spec.key] and not s
+    if is_gated and (verbose or spec.key == "qr" or spec.key == "storage") then
       val = string.format("gated (%s - pass a recognized %s)",
-          qr_aet_reject.reason_text or "AET rejected", qr_aet_arg)
-    elseif qr_aet_reject and spec.key == "modality_worklist"
-        and not s and verbose then
-      val = string.format("gated (%s - pass a recognized %s)",
-          qr_aet_reject.reason_text or "AET rejected", qr_aet_arg)
+          aet_reject.reason_text or "AET rejected", aet_arg)
     elseif verbose or (s and s.accepted) then
       val = service_line(spec.key, s)
     end
@@ -1098,7 +1138,7 @@ action = function(host, port)
     end
   end
 
-  local sec = security_lines(services, called_ae, info, qr_aet_reject)
+  local sec = security_lines(services, called_ae, info, aet_reject)
   out["Security"] = sec
   append_list(lines, "Security", sec)
 

@@ -267,7 +267,7 @@ end
 -- @param n Target length in bytes
 -- @return Fixed-length byte string
 function pad_str(s, n)
-  s = s or ""
+  s = tostring(s or "")
   if #s >= n then return s:sub(1, n) end
   return s .. string.rep(" ", n - #s)
 end
@@ -308,8 +308,14 @@ function write_file(path, data)
   if not f then
     return nil, "Cannot open file for writing: " .. tostring(err)
   end
-  f:write(data)
-  f:close()
+  local wok, werr = f:write(data)
+  local cok, cerr = f:close()
+  if not wok then
+    return nil, "Cannot write file: " .. tostring(werr)
+  end
+  if not cok then
+    return nil, "Cannot close file: " .. tostring(cerr)
+  end
   return true
 end
 
@@ -1471,9 +1477,51 @@ function send_dimse(sock, pctx_id, cmd_bytes, ds_bytes, max_pdu)
   return true
 end
 
+-- Extract body bytes of a single P-DATA-TF PDU.
+local function pdata_body(pdu)
+  if not pdu or #pdu < 6 then return "" end
+  return pdu:sub(7, 6 + string.unpack(">I4", pdu, 3))
+end
+
+-- Wrap unconsumed PDV items from a P-DATA-TF body back onto remaining bytes.
+local function prepend_pdvs(pdu_body, pos, remaining)
+  if pos > #pdu_body then return remaining end
+  local tail = pdu_body:sub(pos)
+  return string.pack(">B B I4", PDU_CODES.DATA, 0x00, #tail) .. tail .. remaining
+end
+
+-- Walk consecutive command (want_cmd=true) or dataset (want_cmd=false) PDVs
+-- in pdu_body starting at pos. Returns status ("done"|"more"|"mismatch"|"err"),
+-- new pos, pctx_id, and whether any PDV was consumed.
+local function consume_pdvs(pdu_body, pos, want_cmd, chunks, pctx_id)
+  local consumed = false
+  while pos + 5 <= #pdu_body do
+    local pdv_len = string.unpack(">I4", pdu_body, pos)
+    if pdv_len < 2 or pos + 3 + pdv_len > #pdu_body then
+      return "err", pos, pctx_id, consumed
+    end
+    local pcid = string.byte(pdu_body, pos + 4)
+    local mch  = string.byte(pdu_body, pos + 5)
+    if ((mch & 0x01) == 0x01) ~= want_cmd then
+      return "mismatch", pos, pctx_id, consumed
+    end
+    local frag = pdu_body:sub(pos + 6, pos + 3 + pdv_len)
+    pos = pos + 4 + pdv_len
+    consumed = true
+    if #frag > 0 then chunks[#chunks + 1] = frag end
+    if pctx_id == nil then pctx_id = pcid end
+    if (mch & 0x02) == 0x02 then
+      return "done", pos, pctx_id, true
+    end
+  end
+  if pos <= #pdu_body then return "err", pos, pctx_id, consumed end
+  return "more", pos, pctx_id, consumed
+end
+
 --- Receive a single DIMSE response (command + optional dataset).
--- Reassembles fragmented command and dataset PDUs in O(N) time and returns
--- any carry bytes for chained reads.
+-- Walks PDV items sequentially in O(N) time so multiple DIMSE messages
+-- coalesced into one P-DATA-TF PDU, fragmented commands/datasets, and
+-- zero-length final PDVs (PS3.8 section 9.3.5.1) are handled cleanly.
 -- @param sock      Nmap socket
 -- @param timeout_s Timeout in seconds
 -- @param carry     (optional) leftover bytes from previous recv_pdu
@@ -1481,83 +1529,61 @@ end
 --         raw_pdu (string), remaining (string), pctx_id (int or nil)
 function recv_dimse(sock, timeout_s, carry)
   local remaining = carry or ""
+  local ok, first_pdu
+  ok, first_pdu, remaining = recv_pdu(sock, timeout_s, remaining)
+  if not ok then return nil, nil, "", first_pdu, remaining, nil end
 
-  local ok, data
-  ok, data, remaining = recv_pdu(sock, timeout_s, remaining)
-  if not ok then return nil, nil, "", data, remaining, nil end
-
-  local pdu_type = string.byte(data, 1)
+  local pdu_type = string.byte(first_pdu, 1)
   if pdu_type ~= PDU_CODES.DATA then
-    return pdu_type, nil, "", data, remaining, nil
+    return pdu_type, nil, "", first_pdu, remaining, nil
   end
 
-  local first_cmd, first_ds, cmd_complete, ds_complete,
-      pctx_id = parse_pdata(data)
-  local cmd_chunks = (#first_cmd > 0) and { first_cmd } or {}
-  local ds_chunks  = (#first_ds > 0) and { first_ds } or {}
+  local pdu_body, pos, pctx_id = pdata_body(first_pdu), 1, nil
 
-  -- Reassemble fragmented command sets if split across PDUs.
-  local cmd_reads = 0
-  while #cmd_chunks > 0 and not cmd_complete and cmd_reads < 64 do
-    cmd_reads = cmd_reads + 1
-    local okc, datac
-    okc, datac, remaining = recv_pdu(sock, timeout_s, remaining)
-    if not okc then
-      stdnse.debug2("recv_dimse: command reassembly read error: %s",
-          tostring(datac))
-      break
-    end
-    if string.byte(datac, 1) ~= PDU_CODES.DATA then
-      remaining = datac .. remaining
-      break
-    end
-    local extra_cmd, extra_ds, extra_cmd_complete, extra_ds_complete,
-        extra_pcid = parse_pdata(datac)
-    if #extra_cmd > 0 then
-      cmd_chunks[#cmd_chunks + 1] = extra_cmd
-      cmd_complete = extra_cmd_complete
-    end
-    if #extra_ds > 0 then
-      ds_chunks[#ds_chunks + 1] = extra_ds
-      ds_complete = extra_ds_complete
-    end
-    if pctx_id == nil then pctx_id = extra_pcid end
-  end
-
-  local cmd_elems = {}
-  if #cmd_chunks > 0 then
-    cmd_elems = parse_command_set(table.concat(cmd_chunks))
-  end
-
-  local has_dataset = false
-  if cmd_elems["0000,0800"] then
-    has_dataset = (cmd_elems["0000,0800"].value ~= DATASET_NOT_PRESENT)
-  end
-
-  if has_dataset then
-    local reads = 0
-    while not ds_complete and reads < 16384 do
+  local function read_stream(want_cmd, max_reads, trunc_err)
+    local chunks, reads, saw_any = {}, 0, false
+    while true do
+      local st, npos, npcid, got = consume_pdvs(
+          pdu_body, pos, want_cmd, chunks, pctx_id)
+      pos, pctx_id = npos, npcid
+      saw_any = saw_any or got
+      if st == "done" then return true, chunks end
+      if st == "err" then return false, nil, "MALFORMED_PDV" end
+      if st == "mismatch" then
+        if want_cmd and not saw_any then return true, chunks end
+        remaining = prepend_pdvs(pdu_body, pos, remaining)
+        return false, nil, trunc_err
+      end
+      if want_cmd and not saw_any then return true, chunks end
       reads = reads + 1
+      if reads > max_reads then return false, nil, trunc_err end
       local ok2, data2
       ok2, data2, remaining = recv_pdu(sock, timeout_s, remaining)
-      if not ok2 then
-        stdnse.debug2("recv_dimse: dataset reassembly read error: %s",
-            tostring(data2))
-        break
-      end
-      if string.byte(data2, 1) ~= PDU_CODES.DATA then
-        remaining = data2 .. remaining
-        break
-      end
-      local _, extra_ds, _, extra_ds_complete = parse_pdata(data2)
-      if #extra_ds > 0 then
-        ds_chunks[#ds_chunks + 1] = extra_ds
-      end
-      ds_complete = extra_ds_complete
+      if not ok2 then return false, nil, data2 end
+      local ptype2 = string.byte(data2, 1)
+      if ptype2 ~= PDU_CODES.DATA then return false, ptype2, data2 end
+      pdu_body, pos = pdata_body(data2), 1
     end
   end
 
-  return pdu_type, cmd_elems, table.concat(ds_chunks), data, remaining, pctx_id
+  local cok, cmd_chunks, cerr = read_stream(true, 64, "TRUNCATED_COMMAND")
+  if not cok then return cmd_chunks, nil, "", cerr, remaining, nil end
+
+  local cmd_elems = (#cmd_chunks > 0)
+      and parse_command_set(table.concat(cmd_chunks)) or {}
+  local has_dataset = cmd_elems["0000,0800"]
+      and (cmd_elems["0000,0800"].value ~= DATASET_NOT_PRESENT)
+
+  local ds_chunks = {}
+  if has_dataset then
+    local dok, dchunks, derr = read_stream(false, 16384, "TRUNCATED_DATASET")
+    if not dok then return dchunks, nil, "", derr, remaining, nil end
+    ds_chunks = dchunks
+  end
+
+  remaining = prepend_pdvs(pdu_body, pos, remaining)
+  return pdu_type, cmd_elems, table.concat(ds_chunks), first_pdu, remaining,
+      pctx_id
 end
 
 -----------------------------------------------------------------------
@@ -2663,6 +2689,80 @@ do
   end)
   test_suite:add_test(
       unittest.equal(nested, 42), "with_host_lock is reentrant")
+end
+
+-- 7. recv_dimse PDV boundaries, zero-length final PDVs, and truncation errors
+do
+  local function mock_sock(chunks)
+    local i = 0
+    return { receive = function() i = i + 1; return chunks[i] ~= nil, chunks[i] or "EOF" end }
+  end
+  local function mk_pdv(pcid, mch, payload)
+    return string.pack(">I4 B B", 2 + #payload, pcid, mch) .. payload
+  end
+  local function mk_pdata(pdvs)
+    local b = table.concat(pdvs)
+    return string.pack(">B B I4", PDU_CODES.DATA, 0x00, #b) .. b
+  end
+  local function mk_get_rsp(status)
+    return build_cmd({
+      { 0x0002, "UI", SOP_CLASS.STUDY_ROOT_QR_GET },
+      { 0x0100, "US", COMMAND_FIELD.C_GET_RSP }, { 0x0120, "US", 1 },
+      { 0x0800, "US", DATASET_NOT_PRESENT }, { 0x0900, "US", status },
+    })
+  end
+
+  local st1 = build_cstore_rq(1, SOP_CLASS.CT_IMAGE_STORAGE, "1.2.3.4")
+  local st2 = build_cstore_rq(2, SOP_CLASS.CT_IMAGE_STORAGE, "1.2.3.5")
+  local p1  = mk_pdata({ mk_pdv(3, 0x03, st1) })
+  local p2  = mk_pdata({ mk_pdv(3, 0x00, "PART1") })
+  local p3  = mk_pdata({ mk_pdv(3, 0x02, "PART2"), mk_pdv(1, 0x03, mk_get_rsp(STATUS.SUCCESS)) })
+
+  -- Coalesced final dataset frag + C-GET-RSP in one PDU
+  local s1 = mock_sock({ p1 .. p2 .. p3 })
+  local pt1, c1, ds1, _, rem1, pc1 = recv_dimse(s1, 5, "")
+  local pt2, c2, _, _, _, pc2 = recv_dimse(s1, 5, rem1)
+  test_suite:add_test(unittest.equal(pt1, PDU_CODES.DATA), "recv_dimse msg1 DATA")
+  test_suite:add_test(unittest.equal(c1["0000,0100"].value, COMMAND_FIELD.C_STORE_RQ), "recv_dimse msg1 cmd")
+  test_suite:add_test(unittest.equal(ds1, "PART1PART2"), "recv_dimse msg1 dataset")
+  test_suite:add_test(unittest.equal(pc1, 3), "recv_dimse msg1 pctx")
+  test_suite:add_test(unittest.equal(pt2, PDU_CODES.DATA), "recv_dimse coalesced C-GET-RSP DATA")
+  test_suite:add_test(unittest.equal(c2["0000,0100"].value, COMMAND_FIELD.C_GET_RSP), "recv_dimse coalesced C-GET-RSP cmd")
+  test_suite:add_test(unittest.equal(pc2, 1), "recv_dimse coalesced C-GET-RSP pctx")
+
+  -- Mid-dataset disconnect and A-ABORT must fail without returning partial data
+  local pt_e, _, ds_e, raw_e = recv_dimse(mock_sock({ p1, p2 }), 5, "")
+  test_suite:add_test(unittest.is_nil(pt_e), "recv_dimse fails on mid-dataset EOF")
+  test_suite:add_test(unittest.equal(ds_e, ""), "recv_dimse discards partial data on EOF")
+  test_suite:add_test(unittest.equal(raw_e, "CONNECTION_RESET"), "recv_dimse reports CONNECTION_RESET")
+  local abort_pdu = string.pack(">B B I4 B B B B", PDU_CODES.ABORT, 0, 4, 0, 0, 2, 0)
+  local pt_a, _, ds_a = recv_dimse(mock_sock({ p1, p2, abort_pdu }), 5, "")
+  test_suite:add_test(unittest.equal(pt_a, PDU_CODES.ABORT), "recv_dimse returns ABORT mid-dataset")
+  test_suite:add_test(unittest.equal(ds_a, ""), "recv_dimse discards partial data on A-ABORT")
+
+  -- Multi-message single PDU + zero-length final dataset PDV (PS3.8 9.3.5.1)
+  local s4 = mock_sock({ mk_pdata({
+    mk_pdv(1, 0x03, mk_get_rsp(STATUS.PENDING)),
+    mk_pdv(3, 0x03, st1), mk_pdv(3, 0x00, "IMG_A"), mk_pdv(3, 0x02, ""),
+  }) })
+  local _, m1, _, _, rem4, m1_pc = recv_dimse(s4, 5, "")
+  local _, m2, m2_ds, _, _, m2_pc = recv_dimse(s4, 5, rem4)
+  test_suite:add_test(unittest.equal(m1["0000,0900"].value, STATUS.PENDING), "recv_dimse single-PDU msg1 PENDING")
+  test_suite:add_test(unittest.equal(m1_pc, 1), "recv_dimse single-PDU msg1 pctx")
+  test_suite:add_test(unittest.equal(m2["0000,0100"].value, COMMAND_FIELD.C_STORE_RQ), "recv_dimse single-PDU msg2 cmd")
+  test_suite:add_test(unittest.equal(m2_ds, "IMG_A"), "recv_dimse zero-length final PDV")
+  test_suite:add_test(unittest.equal(m2_pc, 3), "recv_dimse single-PDU msg2 pctx")
+
+  -- Cross-image coalesced PDU must isolate img1 from img2
+  local s5 = mock_sock({ p1 .. mk_pdata({
+    mk_pdv(3, 0x02, "IMG1"), mk_pdv(5, 0x03, st2), mk_pdv(5, 0x02, "IMG2"),
+  }) })
+  local _, _, i1, _, rem5, i1_pc = recv_dimse(s5, 5, "")
+  local _, _, i2, _, _, i2_pc = recv_dimse(s5, 5, rem5)
+  test_suite:add_test(unittest.equal(i1, "IMG1"), "recv_dimse isolates img1")
+  test_suite:add_test(unittest.equal(i1_pc, 3), "recv_dimse isolates img1 pctx")
+  test_suite:add_test(unittest.equal(i2, "IMG2"), "recv_dimse preserves img2")
+  test_suite:add_test(unittest.equal(i2_pc, 5), "recv_dimse preserves img2 pctx")
 end
 
 return _ENV

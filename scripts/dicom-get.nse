@@ -30,7 +30,7 @@ run against systems with explicit authorization.
 --                                  or "NMAP-GET").
 -- @args dicom-get.save             Directory to save .dcm files (required).
 -- @args dicom-get.study_uid        Specific StudyInstanceUID (default: C-FIND).
--- @args dicom-get.series_uid       Specific SeriesInstanceUID (needs study_uid).
+-- @args dicom-get.series_uid       SeriesInstanceUID (requires study_uid).
 -- @args dicom-get.sop_instance_uid Specific SOPInstanceUID for IMAGE level.
 -- @args dicom-get.patient_name     PatientName C-FIND filter (default: "*").
 -- @args dicom-get.patient_id       PatientID C-FIND filter (default: "").
@@ -40,8 +40,8 @@ run against systems with explicit authorization.
 -- @args dicom-get.max_instances    Max instances per study; 0 = unlimited (50).
 -- @args dicom-get.timeout          DIMSE timeout timespec or seconds (30s).
 -- @args dicom-get.max_pdu          Max PDU length in bytes (default: 16384).
--- @args dicom-get.info_model       "study" (default, auto-fallback) or "patient".
--- @args dicom-get.part10           Prepend DICOM Part 10 header (default: true).
+-- @args dicom-get.info_model       "study" (default) or "patient".
+-- @args dicom-get.part10           Prepend Part 10 header (default: true).
 --
 -- @output
 -- PORT     STATE SERVICE
@@ -54,7 +54,7 @@ run against systems with explicit authorization.
 -- |     Study 1.2.826.0.1.3680043.8.498.1 - Doe^John (PAT001)
 -- |       Saved: 5 instances (612.4 KB)
 -- |   Total: 5 instances, 612.4 KB saved to /tmp/dcm
--- |_  WARNING: Patient data (PHI) downloaded without authentication
+-- |_  WARNING: Patient data downloaded without authentication
 --
 -- @xmloutput
 -- <elem key="Target AE">ORTHANC</elem>
@@ -65,7 +65,7 @@ run against systems with explicit authorization.
 --   <elem>  Saved: 5 instances (612.4 KB)</elem>
 -- </table>
 -- <elem key="Total">5 instances, 612.4 KB saved to /tmp/dcm</elem>
--- <elem key="WARNING">Patient data (PHI) downloaded without authentication</elem>
+-- <elem key="WARNING">Patient data downloaded without authentication</elem>
 --
 -- @see dicom-cfind-ls.nse
 -- @see dicom-info.nse
@@ -395,8 +395,8 @@ local function discover_studies(host, port, called_ae, calling_ae, info_model,
     end
   else
     msg_id = msg_id + 1
-    local rows, serr, _carry
-    rows, serr, _carry, clean_assoc = run_cfind_query(sock, ts, eff_max,
+    local rows, serr, _
+    rows, serr, _, clean_assoc = run_cfind_query(sock, ts, eff_max,
         timeout_s, find_sop, "STUDY", study_tags(pat_id, true),
         max_studies, msg_id, carry)
     if not rows then
@@ -853,7 +853,7 @@ action = function(host, port)
         inst_label(grand_errors))
   end
   if grand_saved > 0 then
-    out["WARNING"] = "Patient data (PHI) downloaded without authentication"
+    out["WARNING"] = "Patient data downloaded without authentication"
   elseif cget_errors == 0 and #studies > 0 then
     out["Note"] = "Studies found but no instances retrieved. Server may not "
         .. "support C-GET (try C-MOVE instead), or storage SOP classes were "

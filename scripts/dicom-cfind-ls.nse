@@ -96,7 +96,6 @@ local nmap      = require "nmap"
 local shortport = require "shortport"
 local stdnse    = require "stdnse"
 local string    = require "string"
-local table     = require "table"
 
 local TS = dicom.TRANSFER_SYNTAX
 
@@ -842,21 +841,14 @@ action = function(host, port)
     return out
   end
 
-  -- FORMAT STABLE XML TABLE + COMPACT TEXT OUTPUT
-  local text_lines = {}
-  local function add_kv(key, val)
-    out[key] = val
-    text_lines[#text_lines + 1] = string.format("  %s: %s", key, tostring(val))
-  end
-
   local model_name = info_model == "patient" and "Patient Root" or "Study Root"
-  add_kv("DICOM Q/R Results", string.format("(%s, FIND)", model_name))
-  add_kv("Patients", #patient_order)
+  out["DICOM Q/R Results"] = string.format("(%s, FIND)", model_name)
+  out["Patients"] = #patient_order
   if study_count > 0 or max_level ~= "PATIENT" then
-    add_kv("Studies", study_count)
+    out["Studies"] = study_count
   end
-  if series_count > 0 then add_kv("Series", series_count) end
-  if instance_count > 0 then add_kv("Instances", instance_count) end
+  if series_count > 0 then out["Series"] = series_count end
+  if instance_count > 0 then out["Instances"] = instance_count end
 
   local show_sample_insts = verbose or (explicit_level ~= nil)
   local lines = {}
@@ -938,20 +930,14 @@ action = function(host, port)
   end
 
   out["Listing"] = lines
-  text_lines[#text_lines + 1] = "  Listing:"
-  for _, l in ipairs(lines) do
-    text_lines[#text_lines + 1] = "    " .. l
-  end
 
-  local auth_warn
   if called_ae == "ANY-SCP" and calling_ae == "FINDSCU" then
-    auth_warn = "Patient data accessible without authentication"
+    out["WARNING"] = "Patient data accessible without authentication"
   else
-    auth_warn = string.format(
+    out["WARNING"] = string.format(
         "Patient data accessible without user authentication "
         .. "(calling_ae='%s', called_ae='%s')", calling_ae, called_ae)
   end
-  add_kv("WARNING", auth_warn)
 
-  return out, "\n" .. table.concat(text_lines, "\n")
+  return out
 end

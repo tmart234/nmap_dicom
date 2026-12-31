@@ -2109,8 +2109,8 @@ function read_dcm_raw(filepath, after_preamble)
   local has_dicm = (#data >= 132 and data:sub(129, 132) == "DICM")
   local sc, si, ts, note
   if has_dicm then
-    local _pos
-    _pos, sc, si, ts, note = parse_part10_meta(data)
+    local _
+    _, sc, si, ts, note = parse_part10_meta(data)
   else
     sc, si, ts = SOP_CLASS.CT_IMAGE_STORAGE, generate_fake_uid(),
         TRANSFER_SYNTAX.EXPLICIT_LE

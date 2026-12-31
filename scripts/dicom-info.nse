@@ -177,8 +177,8 @@ local TS_FAMILY_ORDER = {
   "Explicit VR BE", "Deflate", "JPEG", "JPEG-LS", "JPEG 2000", "HTJ2K", "RLE",
 }
 
--- Curated SOP class catalogue: { uid_suffix, name, is_storage, is_ext }.
--- UIDs without a leading "1." expand under "1.2.840.10008.5.1.4.1.1.".
+-- Curated SOP class catalogue: { uid_or_suffix, name, is_storage, is_ext }.
+-- Storage entries (is_storage = true) expand under STORAGE_UID_PREFIX.
 local STORAGE_UID_PREFIX = "1.2.840.10008.5.1.4.1.1."
 local CATALOGUE_RAW = {
   -- Verification (core)
@@ -290,8 +290,7 @@ local CATALOGUE_RAW = {
 
 local CATALOGUE = {}
 for i, row in ipairs(CATALOGUE_RAW) do
-  local uid = row[1]:sub(1, 2) == "1." and row[1]
-      or (STORAGE_UID_PREFIX .. row[1])
+  local uid = row[3] and (STORAGE_UID_PREFIX .. row[1]) or row[1]
   CATALOGUE[i] = {
     uid   = uid,
     name  = row[2],
@@ -799,7 +798,7 @@ local function retry_fragile(host, port, calling_ae, called_ae, err, opts)
   if not bok then return false end
   binfo.associations = binfo.associations + 2
   binfo.associations_planned = binfo.associations_planned + 2
-  return true, bpcs, bentries, bresults, binfo, aet_rj
+  return true, bpcs, bentries, bresults, binfo, aet_rj, fopts
 end
 
 -- Format human-readable output matching stdnse.output_table() indentation
@@ -872,8 +871,7 @@ action = function(host, port)
     elseif type(terr) == "table" or (tinfo and tinfo.mtls)
         or (allow_fragile and tostring(terr or ""):find("A%-ABORT")) then
       err, info, is_tls, active_opts = terr, tinfo, true, tls_opts
-      allow_fragile = allow_fragile
-          and (tostring(terr or ""):find("A%-ABORT") ~= nil)
+      allow_fragile = allow_fragile and not (tinfo and tinfo.mtls)
     end
   end
 
@@ -885,10 +883,10 @@ action = function(host, port)
         ok, pc_results, info, aet_reject = true, r_res, r_info, r_rj
       end
     elseif allow_fragile then
-      local recovered, bpcs, bentries, bresults, binfo, brj = retry_fragile(
-          host, port, calling_ae, called_ae, err, active_opts)
+      local recovered, bpcs, bentries, bresults, binfo, brj, fopts =
+          retry_fragile(host, port, calling_ae, called_ae, err, active_opts)
       if recovered then
-        ok, downgraded_from = true, probe
+        ok, downgraded_from, active_opts = true, probe, fopts
         probe, pcs, entries, pc_results, info, aet_reject =
             "fragile", bpcs, bentries, bresults, binfo, brj
       end
@@ -945,6 +943,7 @@ action = function(host, port)
     if clean_version then port.version.version = clean_version end
   elseif device_vendor then
     port.version.product = device_vendor
+    if clean_version then port.version.version = clean_version end
   end
   if vendor and device_vendor then
     port.version.extrainfo = "Device: " .. device_vendor

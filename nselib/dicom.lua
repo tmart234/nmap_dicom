@@ -4,8 +4,7 @@
 -- Implements the DICOM Upper Layer protocol (PS3.8) and core DIMSE
 -- services (PS3.7), including A-ASSOCIATE negotiation, P-DATA-TF PDU
 -- encoding/parsing, dataset encoding/parsing (Implicit VR LE, Explicit
--- VR LE/BE), implementation identification, and embedded payload
--- inspection across private tags and EncapsulatedDocument elements.
+-- VR LE/BE), private-tag helpers, and implementation identification.
 --
 -- Preserves the legacy API (start_connection, send, receive,
 -- pdu_header_encode, associate, send_pdata) alongside the DIMSE and
@@ -1487,7 +1486,8 @@ end
 local function prepend_pdvs(pdu_body, pos, remaining)
   if pos > #pdu_body then return remaining end
   local tail = pdu_body:sub(pos)
-  return string.pack(">B B I4", PDU_CODES.DATA, 0x00, #tail) .. tail .. remaining
+  return string.pack(">B B I4", PDU_CODES.DATA, 0x00, #tail)
+      .. tail .. remaining
 end
 
 -- Walk consecutive command (want_cmd=true) or dataset (want_cmd=false) PDVs
@@ -1550,7 +1550,9 @@ function recv_dimse(sock, timeout_s, carry)
       if st == "done" then return true, chunks end
       if st == "err" then return false, nil, "MALFORMED_PDV" end
       if st == "mismatch" then
-        if want_cmd and not saw_any then return true, chunks end
+        if want_cmd and not saw_any then
+          return false, nil, "UNEXPECTED_DATASET_PDV"
+        end
         remaining = prepend_pdvs(pdu_body, pos, remaining)
         return false, nil, trunc_err
       end
@@ -2046,6 +2048,13 @@ local function parse_part10_meta(data)
     end
     local vlen, next_pos
     if LONG_VRS[vr] then
+      if pos + 11 > #data then
+        local detail = string.format(
+            "File Meta (%04X,%04X) truncated long-VR header at offset %d",
+            grp, elem, pos)
+        stdnse.debug1("parse_part10_meta: %s", detail)
+        return pos, sop_class, sop_instance, ts_uid, detail
+      end
       vlen     = string.unpack("<I4", data, pos + 8)
       next_pos = pos + 12 + vlen
     else
@@ -2100,9 +2109,8 @@ function read_dcm_raw(filepath, after_preamble)
   local has_dicm = (#data >= 132 and data:sub(129, 132) == "DICM")
   local sc, si, ts, note
   if has_dicm then
-    local pos
-    pos, sc, si, ts, note = parse_part10_meta(data)
-    if not pos then return nil, nil, nil, nil, note end
+    local _pos
+    _pos, sc, si, ts, note = parse_part10_meta(data)
   else
     sc, si, ts = SOP_CLASS.CT_IMAGE_STORAGE, generate_fake_uid(),
         TRANSFER_SYNTAX.EXPLICIT_LE
@@ -2695,7 +2703,12 @@ end
 do
   local function mock_sock(chunks)
     local i = 0
-    return { receive = function() i = i + 1; return chunks[i] ~= nil, chunks[i] or "EOF" end }
+    return {
+      receive = function()
+        i = i + 1
+        return chunks[i] ~= nil, chunks[i] or "EOF"
+      end,
+    }
   end
   local function mk_pdv(pcid, mch, payload)
     return string.pack(">I4 B B", 2 + #payload, pcid, mch) .. payload
@@ -2716,29 +2729,59 @@ do
   local st2 = build_cstore_rq(2, SOP_CLASS.CT_IMAGE_STORAGE, "1.2.3.5")
   local p1  = mk_pdata({ mk_pdv(3, 0x03, st1) })
   local p2  = mk_pdata({ mk_pdv(3, 0x00, "PART1") })
-  local p3  = mk_pdata({ mk_pdv(3, 0x02, "PART2"), mk_pdv(1, 0x03, mk_get_rsp(STATUS.SUCCESS)) })
+  local p3  = mk_pdata({
+    mk_pdv(3, 0x02, "PART2"),
+    mk_pdv(1, 0x03, mk_get_rsp(STATUS.SUCCESS)),
+  })
 
   -- Coalesced final dataset frag + C-GET-RSP in one PDU
   local s1 = mock_sock({ p1 .. p2 .. p3 })
   local pt1, c1, ds1, _, rem1, pc1 = recv_dimse(s1, 5, "")
   local pt2, c2, _, _, _, pc2 = recv_dimse(s1, 5, rem1)
-  test_suite:add_test(unittest.equal(pt1, PDU_CODES.DATA), "recv_dimse msg1 DATA")
-  test_suite:add_test(unittest.equal(c1["0000,0100"].value, COMMAND_FIELD.C_STORE_RQ), "recv_dimse msg1 cmd")
-  test_suite:add_test(unittest.equal(ds1, "PART1PART2"), "recv_dimse msg1 dataset")
+  test_suite:add_test(
+      unittest.equal(pt1, PDU_CODES.DATA), "recv_dimse msg1 DATA")
+  test_suite:add_test(
+      unittest.equal(c1["0000,0100"].value, COMMAND_FIELD.C_STORE_RQ),
+      "recv_dimse msg1 cmd")
+  test_suite:add_test(
+      unittest.equal(ds1, "PART1PART2"), "recv_dimse msg1 dataset")
   test_suite:add_test(unittest.equal(pc1, 3), "recv_dimse msg1 pctx")
-  test_suite:add_test(unittest.equal(pt2, PDU_CODES.DATA), "recv_dimse coalesced C-GET-RSP DATA")
-  test_suite:add_test(unittest.equal(c2["0000,0100"].value, COMMAND_FIELD.C_GET_RSP), "recv_dimse coalesced C-GET-RSP cmd")
-  test_suite:add_test(unittest.equal(pc2, 1), "recv_dimse coalesced C-GET-RSP pctx")
+  test_suite:add_test(
+      unittest.equal(pt2, PDU_CODES.DATA), "recv_dimse coalesced C-GET-RSP")
+  test_suite:add_test(
+      unittest.equal(c2["0000,0100"].value, COMMAND_FIELD.C_GET_RSP),
+      "recv_dimse coalesced C-GET-RSP cmd")
+  test_suite:add_test(
+      unittest.equal(pc2, 1), "recv_dimse coalesced C-GET-RSP pctx")
 
-  -- Mid-dataset disconnect and A-ABORT must fail without returning partial data
+  -- Mid-dataset disconnect and A-ABORT must fail without partial data
   local pt_e, _, ds_e, raw_e = recv_dimse(mock_sock({ p1, p2 }), 5, "")
-  test_suite:add_test(unittest.is_nil(pt_e), "recv_dimse fails on mid-dataset EOF")
-  test_suite:add_test(unittest.equal(ds_e, ""), "recv_dimse discards partial data on EOF")
-  test_suite:add_test(unittest.equal(raw_e, "CONNECTION_RESET"), "recv_dimse reports CONNECTION_RESET")
-  local abort_pdu = string.pack(">B B I4 B B B B", PDU_CODES.ABORT, 0, 4, 0, 0, 2, 0)
+  test_suite:add_test(
+      unittest.is_nil(pt_e), "recv_dimse fails on mid-dataset EOF")
+  test_suite:add_test(
+      unittest.equal(ds_e, ""), "recv_dimse discards partial data on EOF")
+  test_suite:add_test(
+      unittest.equal(raw_e, "CONNECTION_RESET"),
+      "recv_dimse reports CONNECTION_RESET")
+  local abort_pdu = string.pack(
+      ">B B I4 B B B B", PDU_CODES.ABORT, 0, 4, 0, 0, 2, 0)
   local pt_a, _, ds_a = recv_dimse(mock_sock({ p1, p2, abort_pdu }), 5, "")
-  test_suite:add_test(unittest.equal(pt_a, PDU_CODES.ABORT), "recv_dimse returns ABORT mid-dataset")
-  test_suite:add_test(unittest.equal(ds_a, ""), "recv_dimse discards partial data on A-ABORT")
+  test_suite:add_test(
+      unittest.equal(pt_a, PDU_CODES.ABORT),
+      "recv_dimse returns ABORT mid-dataset")
+  test_suite:add_test(
+      unittest.equal(ds_a, ""), "recv_dimse discards partial data on A-ABORT")
+
+  -- Stray dataset-only PDV must fail cleanly without re-queuing itself
+  local stray = mk_pdata({ mk_pdv(1, 0x02, "ORPHAN") })
+  local pt_s, _, _, raw_s, rem_s = recv_dimse(mock_sock({}), 5, stray)
+  test_suite:add_test(
+      unittest.is_nil(pt_s), "recv_dimse rejects stray dataset PDV")
+  test_suite:add_test(
+      unittest.equal(raw_s, "UNEXPECTED_DATASET_PDV"),
+      "recv_dimse reports UNEXPECTED_DATASET_PDV")
+  test_suite:add_test(
+      unittest.equal(rem_s, ""), "recv_dimse does not re-queue stray PDV")
 
   -- Multi-message single PDU + zero-length final dataset PDV (PS3.8 9.3.5.1)
   local s4 = mock_sock({ mk_pdata({
@@ -2747,11 +2790,18 @@ do
   }) })
   local _, m1, _, _, rem4, m1_pc = recv_dimse(s4, 5, "")
   local _, m2, m2_ds, _, _, m2_pc = recv_dimse(s4, 5, rem4)
-  test_suite:add_test(unittest.equal(m1["0000,0900"].value, STATUS.PENDING), "recv_dimse single-PDU msg1 PENDING")
-  test_suite:add_test(unittest.equal(m1_pc, 1), "recv_dimse single-PDU msg1 pctx")
-  test_suite:add_test(unittest.equal(m2["0000,0100"].value, COMMAND_FIELD.C_STORE_RQ), "recv_dimse single-PDU msg2 cmd")
-  test_suite:add_test(unittest.equal(m2_ds, "IMG_A"), "recv_dimse zero-length final PDV")
-  test_suite:add_test(unittest.equal(m2_pc, 3), "recv_dimse single-PDU msg2 pctx")
+  test_suite:add_test(
+      unittest.equal(m1["0000,0900"].value, STATUS.PENDING),
+      "recv_dimse single-PDU msg1 PENDING")
+  test_suite:add_test(
+      unittest.equal(m1_pc, 1), "recv_dimse single-PDU msg1 pctx")
+  test_suite:add_test(
+      unittest.equal(m2["0000,0100"].value, COMMAND_FIELD.C_STORE_RQ),
+      "recv_dimse single-PDU msg2 cmd")
+  test_suite:add_test(
+      unittest.equal(m2_ds, "IMG_A"), "recv_dimse zero-length final PDV")
+  test_suite:add_test(
+      unittest.equal(m2_pc, 3), "recv_dimse single-PDU msg2 pctx")
 
   -- Cross-image coalesced PDU must isolate img1 from img2
   local s5 = mock_sock({ p1 .. mk_pdata({
@@ -2760,9 +2810,21 @@ do
   local _, _, i1, _, rem5, i1_pc = recv_dimse(s5, 5, "")
   local _, _, i2, _, _, i2_pc = recv_dimse(s5, 5, rem5)
   test_suite:add_test(unittest.equal(i1, "IMG1"), "recv_dimse isolates img1")
-  test_suite:add_test(unittest.equal(i1_pc, 3), "recv_dimse isolates img1 pctx")
+  test_suite:add_test(
+      unittest.equal(i1_pc, 3), "recv_dimse isolates img1 pctx")
   test_suite:add_test(unittest.equal(i2, "IMG2"), "recv_dimse preserves img2")
-  test_suite:add_test(unittest.equal(i2_pc, 5), "recv_dimse preserves img2 pctx")
+  test_suite:add_test(
+      unittest.equal(i2_pc, 5), "recv_dimse preserves img2 pctx")
+
+  -- Truncated Part 10 long-VR File Meta must not throw on string.unpack
+  local trunc = string.rep("\x00", 128) .. "DICM"
+      .. "\x02\x00\x01\x00OB\x00\x00\x01"
+  local pok, _, _, _, _, note = pcall(parse_part10_meta, trunc)
+  test_suite:add_test(
+      unittest.is_true(pok), "parse_part10_meta survives truncated OB header")
+  test_suite:add_test(
+      unittest.is_true(type(note) == "string" and #note > 0),
+      "parse_part10_meta reports truncated OB note")
 end
 
 return _ENV

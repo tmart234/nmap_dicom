@@ -125,7 +125,7 @@ portrule = shortport.port_or_service(
 
 local function get_arg(key, default)
   local v = stdnse.get_script_args("dicom-cfind-ls." .. key)
-  if v == nil then return default end
+  if v == nil or type(v) == "boolean" then return default end
   return v
 end
 
@@ -270,8 +270,19 @@ function CfindSession:ensure_open()
       self.host, self.port, self.called_ae, self.calling_ae,
       { self.find_sop }, self.max_pdu, self.timeout_s, CFIND_TS,
       nil, self.tls, DEFAULT_RETRIES)
+  local err_s = not ok and tostring(sock) or nil
+  if not ok and not self.tls and stdnse.get_script_args("dicom.tls") == nil
+      and (err_s == "UNEXPECTED_PDU(0x15)"
+          or err_s == "UNEXPECTED_PDU(0x16)") then
+    stdnse.debug1("C-FIND: TLS record on plaintext; retrying TLS")
+    self.tls = true
+    ok, sock, pctxs, server_max_pdu = dicom.do_associate(
+        self.host, self.port, self.called_ae, self.calling_ae,
+        { self.find_sop }, self.max_pdu, self.timeout_s, CFIND_TS,
+        nil, true, DEFAULT_RETRIES)
+    err_s = not ok and tostring(sock) or nil
+  end
   if not ok then
-    local err_s = tostring(sock)
     if err_s:find("^REJECT%(") or err_s == "A-ABORT" then
       self.dicom_confirmed = true
     end
@@ -455,14 +466,19 @@ end
 -----------------------------------------------------------------------
 
 action = function(host, port)
-  local called_ae = get_arg("called_ae",
-      stdnse.get_script_args("dicom.called_aet") or "ANY-SCP")
-  local calling_ae = get_arg("calling_ae",
-      stdnse.get_script_args("dicom.calling_aet") or "FINDSCU")
+  local called_ae = tostring(get_arg("called_ae",
+      stdnse.get_script_args("dicom.called_aet") or "ANY-SCP"))
+  local calling_ae = tostring(get_arg("calling_ae",
+      stdnse.get_script_args("dicom.calling_aet") or "FINDSCU"))
+  if #called_ae > 16 or #calling_ae > 16 then
+    local out = stdnse.output_table()
+    out["Error"] = "Called/Calling AE Title must be at most 16 bytes."
+    return out
+  end
 
   local priv_tags = build_private_query_tags(get_arg("private_tags", nil))
 
-  local explicit_level = stdnse.get_script_args("dicom-cfind-ls.level")
+  local explicit_level = get_arg("level", nil)
   local default_level = (#priv_tags > 0) and "IMAGE" or "SERIES"
   local max_level = tostring(explicit_level or default_level):upper()
   if not VALID_LEVELS[max_level] then
@@ -493,7 +509,7 @@ action = function(host, port)
   local pat_id     = tostring(get_arg("patient_id",   ""))
   local study_date = tostring(get_arg("study_date",   ""))
   local modality   = tostring(get_arg("modality",     ""))
-  local explicit_model = stdnse.get_script_args("dicom-cfind-ls.info_model")
+  local explicit_model = get_arg("info_model", nil)
   local info_model = tostring(explicit_model or "study"):lower()
 
   local is_tls   = dicom.tls_enabled(port)
@@ -520,7 +536,7 @@ action = function(host, port)
 
       -- Build STUDY-level standard + minimal tags. User-supplied study_date
       -- and modality filters ALWAYS live in base so fallback never strips
-      -- filters and widens PHI queries/downloads.
+      -- filters and widens PHI queries.
       local function build_study_tags(for_patient_id)
         local base = (info_model == "patient")
             and {
@@ -661,6 +677,7 @@ action = function(host, port)
 
       local top_ok, top_err = run_top_query()
       if not top_ok then
+        is_tls = sess.tls
         sess:release()
         return false, top_err, any_fallback, pats, pat_order,
             st_count, sr_count, inst_count, sess.dicom_confirmed, capped
@@ -755,10 +772,20 @@ action = function(host, port)
         end
       end
 
+      is_tls = sess.tls
       sess:release()
       return true, nil, any_fallback, pats, pat_order,
           st_count, sr_count, inst_count, sess.dicom_confirmed, capped
     end)
+
+  local function mark_dicom_port()
+    local cur = port.version and port.version.name
+    if not cur or cur == "" or cur == "unknown"
+        or cur == "dicom" or cur == "dicom-tls" then
+      port.version.name = is_tls and "dicom-tls" or "dicom"
+      nmap.set_port_version(host, port)
+    end
+  end
 
   local out = stdnse.output_table()
   if not run_ok then
@@ -768,6 +795,7 @@ action = function(host, port)
       stdnse.debug1("C-FIND failed on unconfirmed endpoint: %s", err_s)
       return nil
     end
+    mark_dicom_port()
     local dimse_hex = err_s:match("^DIMSE_STATUS%(0x(%x+)%)$")
     if err_s == "NO_ACCEPTED_PCTX" then
       out["Error"] = "No accepted presentation context for C-FIND"
@@ -807,6 +835,8 @@ action = function(host, port)
     stdnse.verbose1("C-FIND: server rejected extended tags; used fallback")
   end
 
+  if dicom_confirmed then mark_dicom_port() end
+
   if #patient_order == 0 then
     out["Result"] = "No studies found (check AE title or filters)"
     return out
@@ -828,6 +858,7 @@ action = function(host, port)
   if series_count > 0 then add_kv("Series", series_count) end
   if instance_count > 0 then add_kv("Instances", instance_count) end
 
+  local show_sample_insts = verbose or (explicit_level ~= nil)
   local lines = {}
   for _, pkey in ipairs(patient_order) do
     local p = patients[pkey]
@@ -872,7 +903,7 @@ action = function(host, port)
         end
 
         for ii, inst in ipairs(series.instances) do
-          local show_inst = debug_on or (verbose and ii <= 5)
+          local show_inst = debug_on or (show_sample_insts and ii <= 5)
               or #inst.private_tags > 0
           if show_inst then
             lines[#lines + 1] = string.format("      [Instance] #%s %s (%s)",
@@ -882,7 +913,7 @@ action = function(host, port)
                 format_private_lines(inst.private_tags, "        ")) do
               lines[#lines + 1] = pl
             end
-          elseif verbose and ii == 6 then
+          elseif show_sample_insts and ii == 6 then
             lines[#lines + 1] = string.format(
                 "      ... and %d more instances (use -d for all)",
                 #series.instances - 5)
@@ -921,10 +952,6 @@ action = function(host, port)
         .. "(calling_ae='%s', called_ae='%s')", calling_ae, called_ae)
   end
   add_kv("WARNING", auth_warn)
-
-  nmap.set_port_state(host, port, "open")
-  port.version.name = is_tls and "dicom-tls" or "dicom"
-  nmap.set_port_version(host, port)
 
   return out, "\n" .. table.concat(text_lines, "\n")
 end

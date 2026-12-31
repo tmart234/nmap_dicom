@@ -152,6 +152,7 @@ action = function(host, port)
     end
   elseif device_vendor then
     port.version.product = device_vendor
+    if clean_ver then port.version.version = clean_ver end
     impl = device_vendor .. (clean_ver and (" " .. clean_ver) or "")
   elseif impl_ver then
     impl = impl_ver

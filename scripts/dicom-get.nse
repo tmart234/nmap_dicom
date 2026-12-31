@@ -179,7 +179,8 @@ local function mkdir_p(dir)
     ok, err = lfs.mkdir(clean)
     if ok or is_dir(clean) then return true end
   end
-  return nil, string.format("cannot create directory %q: %s", clean, tostring(err))
+  return nil, string.format(
+      "cannot create directory %q: %s", clean, tostring(err))
 end
 
 local function prepare_save_dir(dir)
@@ -190,7 +191,8 @@ local function prepare_save_dir(dir)
       os.time(), math.random(100000, 999999))
   local f, ferr = io.open(probe, "wb")
   if not f then
-    return nil, string.format("save directory %q is not writable: %s", clean, tostring(ferr))
+    return nil, string.format(
+        "save directory %q is not writable: %s", clean, tostring(ferr))
   end
   f:close()
   os.remove(probe)
@@ -255,7 +257,9 @@ local function run_cfind_query(sock, ts, eff_max, timeout_s, find_sop, level,
   local sok, serr = dicom.send_dimse(sock, 1,
       dicom.build_cfind_rq(msg_id, find_sop),
       dicom.build_cfind_dataset(level, query_tags, ts), eff_max)
-  if not sok then return nil, "SEND_FAILED: " .. tostring(serr), carry, false end
+  if not sok then
+    return nil, "SEND_FAILED: " .. tostring(serr), carry, false
+  end
 
   local rows, cancelled, drain = {}, false, 0
   carry = carry or ""
@@ -268,8 +272,10 @@ local function run_cfind_query(sock, ts, eff_max, timeout_s, find_sop, level,
       return nil, string.format("UNEXPECTED_PDU(0x%02X)", pt), carry, false
     end
 
-    local status = (cmd and cmd["0000,0900"]) and cmd["0000,0900"].value or 0xFFFF
-    if status == dicom.STATUS.PENDING or status == dicom.STATUS.PENDING_WARN then
+    local status = (cmd and cmd["0000,0900"])
+        and cmd["0000,0900"].value or 0xFFFF
+    if status == dicom.STATUS.PENDING
+        or status == dicom.STATUS.PENDING_WARN then
       if cancelled then
         drain = drain + 1
         if drain >= MAX_CANCEL_DRAIN then return rows, nil, carry, false end
@@ -278,7 +284,8 @@ local function run_cfind_query(sock, ts, eff_max, timeout_s, find_sop, level,
         if elems then rows[#rows + 1] = elems end
         if limit > 0 and #rows >= limit then
           cancelled = true
-          if not dicom.send_dimse(sock, 1, dicom.build_ccancel_rq(msg_id), nil, eff_max) then
+          if not dicom.send_dimse(sock, 1,
+              dicom.build_ccancel_rq(msg_id), nil, eff_max) then
             return rows, nil, carry, false
           end
         end
@@ -288,7 +295,8 @@ local function run_cfind_query(sock, ts, eff_max, timeout_s, find_sop, level,
     else
       local comment = clean_cmd_str(cmd and cmd["0000,0902"])
       local err = string.format("DIMSE_STATUS(0x%04X)", status)
-      return nil, (comment ~= "" and (err .. ": " .. comment) or err), carry, true
+      return nil,
+          (comment ~= "" and (err .. ": " .. comment) or err), carry, true
     end
   end
 end
@@ -315,9 +323,11 @@ local function discover_studies(host, port, called_ae, calling_ae, info_model,
     if not explicit_model and info_model == "study" then
       stdnse.debug1("C-FIND: Study Root rejected; retrying Patient Root")
       return discover_studies(host, port, called_ae, calling_ae, "patient",
-          true, pat_name, pat_id, modality, max_pdu, timeout_s, max_studies, used_tls)
+          true, pat_name, pat_id, modality, max_pdu, timeout_s,
+          max_studies, used_tls)
     end
-    return nil, "No accepted presentation context for C-FIND", info_model, used_tls, true
+    return nil, "No accepted presentation context for C-FIND",
+        info_model, used_tls, true
   end
 
   local ts = dicom.get_accepted_ts(pctxs, 1) or TS.EXPLICIT_LE
@@ -329,10 +339,12 @@ local function discover_studies(host, port, called_ae, calling_ae, info_model,
     local uid = elems["0020,000D"] or ""
     if uid == "" or seen_uids[uid] then return end
     seen_uids[uid] = true
+    local pname = elems["0010,0010"]
+    local pid   = elems["0010,0020"]
     studies[#studies + 1] = {
       study_uid    = uid,
-      patient_name = (elems["0010,0010"] ~= "" and elems["0010,0010"]) or fb_name or "",
-      patient_id   = (elems["0010,0020"] ~= "" and elems["0010,0020"]) or fb_id or "",
+      patient_name = (pname and pname ~= "" and pname) or fb_name or "",
+      patient_id   = (pid and pid ~= "" and pid) or fb_id or "",
       sop_classes  = split_uids(elems["0008,0062"]),
     }
   end
@@ -350,9 +362,10 @@ local function discover_studies(host, port, called_ae, calling_ae, info_model,
   if info_model == "patient" then
     msg_id = msg_id + 1
     local pats, perr
-    pats, perr, carry, clean_assoc = run_cfind_query(sock, ts, eff_max, timeout_s,
-        find_sop, "PATIENT", {
-          tag(0x0010, 0x0010, "PN", pat_name), tag(0x0010, 0x0020, "LO", pat_id),
+    pats, perr, carry, clean_assoc = run_cfind_query(sock, ts, eff_max,
+        timeout_s, find_sop, "PATIENT", {
+          tag(0x0010, 0x0010, "PN", pat_name),
+          tag(0x0010, 0x0020, "LO", pat_id),
         }, max_studies, msg_id, carry)
     if not pats then
       close_assoc(sock, clean_assoc)
@@ -383,14 +396,17 @@ local function discover_studies(host, port, called_ae, calling_ae, info_model,
   else
     msg_id = msg_id + 1
     local rows, serr, _carry
-    rows, serr, _carry, clean_assoc = run_cfind_query(sock, ts, eff_max, timeout_s,
-        find_sop, "STUDY", study_tags(pat_id, true), max_studies, msg_id, carry)
+    rows, serr, _carry, clean_assoc = run_cfind_query(sock, ts, eff_max,
+        timeout_s, find_sop, "STUDY", study_tags(pat_id, true),
+        max_studies, msg_id, carry)
     if not rows then
       close_assoc(sock, clean_assoc)
-      if not explicit_model and tostring(serr):find("DIMSE_STATUS%(0x0122%)") then
+      if not explicit_model
+          and tostring(serr):find("DIMSE_STATUS%(0x0122%)") then
         stdnse.debug1("C-FIND: Study Root unsupported; retrying Patient Root")
         return discover_studies(host, port, called_ae, calling_ae, "patient",
-            true, pat_name, pat_id, modality, max_pdu, timeout_s, max_studies, used_tls)
+            true, pat_name, pat_id, modality, max_pdu, timeout_s,
+            max_studies, used_tls)
       end
       return nil, serr, info_model, used_tls, true
     end
@@ -403,7 +419,9 @@ end
 
 -- Build presentation contexts + SCP role selection for C-GET sub-operations.
 local function build_cget_pcs(get_sop, study_sops, compact)
-  local pcs = {{ abstract_syntax = get_sop, transfer_syntaxes = UNCOMPRESSED_TS }}
+  local pcs = {{
+    abstract_syntax = get_sop, transfer_syntaxes = UNCOMPRESSED_TS,
+  }}
   local pc_to_sop, roles, seen = { [1] = get_sop }, {}, { [get_sop] = true }
 
   local function add_pc(sop, ts_list)
@@ -413,7 +431,7 @@ local function build_cget_pcs(get_sop, study_sops, compact)
     return true
   end
 
-  if study_sops and #study_sops > 0 and not compact then
+  if study_sops and #study_sops > 0 then
     local unique = {}
     for _, sop in ipairs(study_sops) do
       if sop and not seen[sop] then
@@ -421,13 +439,16 @@ local function build_cget_pcs(get_sop, study_sops, compact)
         unique[#unique + 1] = sop
       end
     end
-    local per_codec = (#unique * (1 + #COMPRESSED_TS) <= 127)
-    for _, sop in ipairs(unique) do
+    local per_codec = not compact and (#unique * (1 + #COMPRESSED_TS) <= 127)
+    local limit = compact and math.min(#unique, COMPACT_SOP_COUNT) or #unique
+    local ts_list = compact and UNCOMPRESSED_TS or STORE_TS
+    for i = 1, limit do
+      local sop = unique[i]
       if per_codec then
         add_pc(sop, UNCOMPRESSED_TS)
         for _, ts_uid in ipairs(COMPRESSED_TS) do add_pc(sop, { ts_uid }) end
-      else
-        add_pc(sop, STORE_TS)
+      elseif not add_pc(sop, ts_list) then
+        break
       end
       roles[#roles + 1] = { uid = sop, scu = false, scp = true }
     end
@@ -450,11 +471,17 @@ end
 local function describe_cget_status(code, failed, comment)
   local label = (code == 0x0124 and "Not Authorized (0x0124)")
       or (code == 0x0122 and "SOP Class Not Supported (0x0122)")
-      or (code >= 0xA700 and code <= 0xA7FF and string.format("Out of Resources (0x%04X)", code))
-      or (code >= 0xA900 and code <= 0xA9FF and string.format("Identifier does not match SOP Class (0x%04X)", code))
-      or (code >= 0xC000 and code <= 0xCFFF and string.format("Unable to process (0x%04X)", code))
+      or (code >= 0xA700 and code <= 0xA7FF
+          and string.format("Out of Resources (0x%04X)", code))
+      or (code >= 0xA900 and code <= 0xA9FF
+          and string.format(
+              "Identifier does not match SOP Class (0x%04X)", code))
+      or (code >= 0xC000 and code <= 0xCFFF
+          and string.format("Unable to process (0x%04X)", code))
       or string.format("C-GET status 0x%04X", code)
-  if failed and failed > 0 then label = label .. string.format(" (%d failed)", failed) end
+  if failed and failed > 0 then
+    label = label .. string.format(" (%d failed)", failed)
+  end
   return (comment and comment ~= "") and (label .. ": " .. comment) or label
 end
 
@@ -465,10 +492,11 @@ local function do_cget(host, port, called_ae, calling_ae, get_sop, query_tags,
   local ok, sock, pctxs, srv_pdu, _, used_tls = assoc_tls_retry(host, port,
       called_ae, calling_ae, pcs, max_pdu, timeout_s, roles, tls)
 
-  if not ok and (not study_sops or #study_sops == 0)
-      and (tostring(sock) == "A-ABORT" or tostring(sock) == "CONNECTION_RESET") then
-    stdnse.debug1("C-GET: large RQ failed (%s); retrying compact SOP list", tostring(sock))
-    pcs, roles, pc_to_sop = build_cget_pcs(get_sop, nil, true)
+  if not ok and (tostring(sock) == "A-ABORT"
+      or tostring(sock) == "CONNECTION_RESET") then
+    stdnse.debug1("C-GET: large RQ failed (%s); retrying compact SOP list",
+        tostring(sock))
+    pcs, roles, pc_to_sop = build_cget_pcs(get_sop, study_sops, true)
     ok, sock, pctxs, srv_pdu, _, used_tls = assoc_tls_retry(host, port,
         called_ae, calling_ae, pcs, max_pdu, timeout_s, roles, used_tls)
   end
@@ -479,7 +507,8 @@ local function do_cget(host, port, called_ae, calling_ae, get_sop, query_tags,
   end
   if not (pctxs[1] and pctxs[1].accepted) then
     dicom.do_release(sock, 3)
-    return 0, 0, 0, "C-GET SOP class rejected by SCP", nil, used_tls, true, true
+    return 0, 0, 0, "C-GET SOP class rejected by SCP", nil, used_tls,
+        true, true
   end
 
   local has_storage = false
@@ -488,25 +517,30 @@ local function do_cget(host, port, called_ae, calling_ae, get_sop, query_tags,
   end
   if not has_storage then
     dicom.do_release(sock, 3)
-    return 0, 0, 0, "No storage presentation contexts accepted for C-GET sub-operations",
+    return 0, 0, 0,
+        "No storage presentation contexts accepted for C-GET sub-operations",
         nil, used_tls, true, false
   end
 
-  local ts, eff_max = dicom.get_accepted_ts(pctxs, 1) or TS.EXPLICIT_LE, eff_pdu(srv_pdu, max_pdu)
+  local ts = dicom.get_accepted_ts(pctxs, 1) or TS.EXPLICIT_LE
+  local eff_max = eff_pdu(srv_pdu, max_pdu)
   local sok, serr = dicom.send_dimse(sock, 1, dicom.build_cget_rq(1, get_sop),
       dicom.build_cget_dataset(level, query_tags, ts), eff_max)
   if not sok then
     dicom.do_abort(sock)
-    return 0, 0, 0, "Failed to send C-GET-RQ: " .. tostring(serr), nil, used_tls, true, false
+    return 0, 0, 0, "Failed to send C-GET-RQ: " .. tostring(serr),
+        nil, used_tls, true, false
   end
 
   local saved, write_errors, total_bytes = 0, 0, 0
-  local carry, cancel_sent, post_cancel, unexpected = "", false, 0, 0
+  local carry, cancel_sent, post_cancel, pending_drain = "", false, 0, 0
+  local unexpected = 0
   local cget_err, cget_warn, cget_rejected, clean_assoc = nil, nil, false, true
 
   while true do
     local pt, cmd, resp_ds, raw, in_pctx
-    pt, cmd, resp_ds, raw, carry, in_pctx = dicom.recv_dimse(sock, timeout_s, carry)
+    pt, cmd, resp_ds, raw, carry, in_pctx =
+        dicom.recv_dimse(sock, timeout_s, carry)
     if not pt then
       cget_err, clean_assoc = "C-GET receive error: " .. tostring(raw), false
       break
@@ -514,7 +548,8 @@ local function do_cget(host, port, called_ae, calling_ae, get_sop, query_tags,
       cget_err, clean_assoc = "C-GET aborted by SCP (A-ABORT)", false
       break
     elseif pt ~= dicom.PDU_CODES.DATA then
-      cget_err, clean_assoc = string.format("Unexpected PDU 0x%02X during C-GET", pt), false
+      cget_err = string.format("Unexpected PDU 0x%02X during C-GET", pt)
+      clean_assoc = false
       break
     end
 
@@ -522,7 +557,8 @@ local function do_cget(host, port, called_ae, calling_ae, get_sop, query_tags,
     if cmd_field == dicom.COMMAND_FIELD.C_STORE_RQ then
       local store_pctx = in_pctx or 1
       local sop_class = clean_cmd_str(cmd["0000,0002"])
-      local eff_class = (sop_class ~= "") and sop_class or pc_to_sop[store_pctx] or ""
+      local eff_class = (sop_class ~= "") and sop_class
+          or pc_to_sop[store_pctx] or ""
       local sop_instance = clean_cmd_str(cmd["0000,1000"])
       local msg_id_rsp = (cmd["0000,0110"]) and cmd["0000,0110"].value or 1
       local store_ts = dicom.get_accepted_ts(pctxs, store_pctx) or ts
@@ -534,49 +570,74 @@ local function do_cget(host, port, called_ae, calling_ae, get_sop, query_tags,
         write_errors, rsp_status = write_errors + 1, dicom.STATUS.FAIL_ERROR
       else
         local filename = safe_dcm_filename(sop_instance, used_names)
-        local eff_uid = (sop_instance ~= "") and sop_instance or filename:gsub("%.dcm$", "")
+        local eff_uid = (sop_instance ~= "") and sop_instance
+            or filename:gsub("%.dcm$", "")
         local data = add_part10
-            and (build_part10_header(eff_class, eff_uid, store_ts) .. resp_ds) or resp_ds
-        local wok, werr = dicom.write_file(save_dir .. PATH_SEP .. filename, data)
+            and (build_part10_header(eff_class, eff_uid, store_ts) .. resp_ds)
+            or resp_ds
+        local wok, werr = dicom.write_file(save_dir .. PATH_SEP .. filename,
+            data)
         if wok then
           saved, total_bytes = saved + 1, total_bytes + #data
           stdnse.debug1("C-GET: saved %s (%s)", filename, fmt_bytes(#data))
         else
-          write_errors, rsp_status = write_errors + 1, dicom.STATUS.FAIL_REFUSED_MV
-          stdnse.debug1("C-GET: save failed for %s: %s", filename, tostring(werr))
+          write_errors = write_errors + 1
+          rsp_status = dicom.STATUS.FAIL_REFUSED_MV
+          stdnse.debug1("C-GET: save failed for %s: %s",
+              filename, tostring(werr))
         end
       end
 
       local rok, rerr = dicom.send_dimse(sock, store_pctx,
-          dicom.build_cstore_rsp(msg_id_rsp, eff_class, sop_instance, rsp_status), nil, eff_max)
+          dicom.build_cstore_rsp(
+              msg_id_rsp, eff_class, sop_instance, rsp_status),
+          nil, eff_max)
       if not rok then
-        cget_err, clean_assoc = "Failed to send C-STORE-RSP: " .. tostring(rerr), false
+        cget_err = "Failed to send C-STORE-RSP: " .. tostring(rerr)
+        clean_assoc = false
         break
       end
 
       if max_instances > 0 and saved >= max_instances and not cancel_sent then
         cancel_sent = true
-        stdnse.debug1("C-GET: max_instances (%d) reached; sending C-CANCEL-RQ", max_instances)
-        if not dicom.send_dimse(sock, 1, dicom.build_ccancel_rq(1), nil, eff_max) then
-          clean_assoc = false; break
+        stdnse.debug1("C-GET: max_instances (%d) reached; sending C-CANCEL-RQ",
+            max_instances)
+        if not dicom.send_dimse(sock, 1, dicom.build_ccancel_rq(1),
+            nil, eff_max) then
+          clean_assoc = false
+          break
         end
       end
       if cancel_sent and post_cancel >= MAX_POST_CANCEL_STORE then
-        clean_assoc = false; break
+        clean_assoc = false
+        break
       end
 
     elseif cmd_field == dicom.COMMAND_FIELD.C_GET_RSP then
       local status = (cmd["0000,0900"]) and cmd["0000,0900"].value or 0xFFFF
       local failed = (cmd["0000,1022"]) and cmd["0000,1022"].value or 0
-      if status ~= dicom.STATUS.PENDING and status ~= dicom.STATUS.PENDING_WARN then
+      if status == dicom.STATUS.PENDING
+          or status == dicom.STATUS.PENDING_WARN then
+        if cancel_sent then
+          pending_drain = pending_drain + 1
+          if pending_drain >= MAX_CANCEL_DRAIN then
+            clean_assoc = false
+            break
+          end
+        end
+      else
         local comment = clean_cmd_str(cmd["0000,0902"])
-        if status == dicom.STATUS.SUCCESS or (cancel_sent and status == dicom.STATUS.CANCEL) then
+        if status == dicom.STATUS.SUCCESS
+            or (cancel_sent and status == dicom.STATUS.CANCEL) then
           if failed > 0 then
-            cget_warn = string.format("SCP reported %d failed sub-operation%s",
+            cget_warn = string.format(
+                "SCP reported %d failed sub-operation%s",
                 failed, failed == 1 and "" or "s")
           end
         elseif status == dicom.STATUS.WARN_COERCE and saved > 0 then
-          cget_warn = string.format("partial retrieval: SCP reported %d failed sub-operation%s (status 0xB000)",
+          cget_warn = string.format(
+              "partial retrieval: SCP reported %d failed sub-operation%s"
+              .. " (status 0xB000)",
               failed, failed == 1 and "" or "s")
         else
           if status == 0x0122 then cget_rejected = true end
@@ -594,21 +655,29 @@ local function do_cget(host, port, called_ae, calling_ae, get_sop, query_tags,
   end
 
   close_assoc(sock, clean_assoc)
-  return saved, total_bytes, write_errors, cget_err, cget_warn, used_tls, true, cget_rejected
+  return saved, total_bytes, write_errors, cget_err, cget_warn, used_tls,
+      true, cget_rejected
 end
 
 local function mark_dicom_port(host, port, tls)
   local cur = port.version and port.version.name
-  if not cur or cur == "" or cur == "unknown" or cur == "dicom" or cur == "dicom-tls" then
+  if not cur or cur == "" or cur == "unknown"
+      or cur == "dicom" or cur == "dicom-tls" then
     port.version.name = tls and "dicom-tls" or "dicom"
     nmap.set_port_version(host, port)
   end
 end
 
+local function inst_label(n)
+  return string.format("%d instance%s", n, n == 1 and "" or "s")
+end
+
 action = function(host, port)
   local out = stdnse.output_table()
-  local called_ae = str_arg("called_ae", stdnse.get_script_args("dicom.called_aet") or "ANY-SCP")
-  local calling_ae = str_arg("calling_ae", stdnse.get_script_args("dicom.calling_aet") or "NMAP-GET")
+  local called_ae = str_arg("called_ae",
+      stdnse.get_script_args("dicom.called_aet") or "ANY-SCP")
+  local calling_ae = str_arg("calling_ae",
+      stdnse.get_script_args("dicom.calling_aet") or "NMAP-GET")
   if #called_ae > 16 or #calling_ae > 16 then
     out["Error"] = "Called/Calling AE Title must be at most 16 bytes."
     return out
@@ -616,24 +685,33 @@ action = function(host, port)
 
   local save_arg = str_arg("save", nil)
   if not save_arg or save_arg == "" then
-    out["Error"] = "dicom-get.save is required. Specify a directory to save retrieved .dcm files."
+    out["Error"] = "dicom-get.save is required. "
+        .. "Specify a directory to save retrieved .dcm files."
     return out
   end
 
-  local study_uid, series_uid = str_arg("study_uid", nil), str_arg("series_uid", nil)
+  local study_uid  = str_arg("study_uid", nil)
+  local series_uid = str_arg("series_uid", nil)
   local sop_instance_uid = str_arg("sop_instance_uid", nil)
-  local pat_name, pat_id, modality = str_arg("patient_name", "*"), str_arg("patient_id", ""), str_arg("modality", "")
+  local pat_name = str_arg("patient_name", "*")
+  local pat_id   = str_arg("patient_id", "")
+  local modality = str_arg("modality", "")
 
   local level = str_arg("level", "STUDY"):upper()
   if not VALID_LEVELS[level] then level = "STUDY" end
-  if sop_instance_uid and sop_instance_uid ~= "" then level = "IMAGE"
-  elseif series_uid and series_uid ~= "" and level == "STUDY" then level = "SERIES" end
+  if sop_instance_uid and sop_instance_uid ~= "" then
+    level = "IMAGE"
+  elseif series_uid and series_uid ~= "" and level == "STUDY" then
+    level = "SERIES"
+  end
 
   if (series_uid and series_uid ~= "" and (not study_uid or study_uid == ""))
       or (level == "SERIES" and (not series_uid or series_uid == ""))
       or (level == "IMAGE" and (not sop_instance_uid or sop_instance_uid == ""
-          or not series_uid or series_uid == "" or not study_uid or study_uid == "")) then
-    out["Error"] = "dicom-get: SERIES requires study_uid+series_uid; IMAGE requires study_uid+series_uid+sop_instance_uid."
+          or not series_uid or series_uid == ""
+          or not study_uid or study_uid == "")) then
+    out["Error"] = "dicom-get: SERIES requires study_uid+series_uid; "
+        .. "IMAGE requires study_uid+series_uid+sop_instance_uid."
     return out
   end
 
@@ -643,7 +721,8 @@ action = function(host, port)
   local raw_to        = stdnse.get_script_args("dicom-get.timeout")
   local parsed_to     = raw_to and stdnse.parse_timespec(tostring(raw_to))
   local timeout_s     = (parsed_to and parsed_to > 0) and parsed_to or 30
-  local add_part10    = dicom.parse_bool_arg(stdnse.get_script_args("dicom-get.part10"), true)
+  local add_part10    = dicom.parse_bool_arg(
+      stdnse.get_script_args("dicom-get.part10"), true)
 
   local model_arg = str_arg("info_model", nil)
   local model_lc = model_arg and model_arg:lower()
@@ -660,7 +739,10 @@ action = function(host, port)
 
   dicom.with_host_lock(host, function()
     if study_uid and study_uid ~= "" then
-      studies = {{ study_uid = study_uid, patient_name = "(specified)", patient_id = pat_id, sop_classes = {} }}
+      studies = {{
+        study_uid = study_uid, patient_name = "(specified)",
+        patient_id = pat_id, sop_classes = {},
+      }}
     else
       local d_conf
       studies, disc_err, info_model, tls, d_conf = discover_studies(host, port,
@@ -677,17 +759,22 @@ action = function(host, port)
           if model == "patient" and study.patient_id ~= "" then
             t[#t + 1] = tag(0x0010, 0x0020, "LO", study.patient_id)
           end
-          if series_uid and series_uid ~= "" then t[#t + 1] = tag(0x0020, 0x000E, "UI", series_uid) end
-          if sop_instance_uid and sop_instance_uid ~= "" then t[#t + 1] = tag(0x0008, 0x0018, "UI", sop_instance_uid) end
+          if series_uid and series_uid ~= "" then
+            t[#t + 1] = tag(0x0020, 0x000E, "UI", series_uid)
+          end
+          if sop_instance_uid and sop_instance_uid ~= "" then
+            t[#t + 1] = tag(0x0008, 0x0018, "UI", sop_instance_uid)
+          end
           return t
         end
 
         local get_sop = (info_model == "patient")
-            and dicom.SOP_CLASS.PATIENT_ROOT_QR_GET or dicom.SOP_CLASS.STUDY_ROOT_QR_GET
+            and dicom.SOP_CLASS.PATIENT_ROOT_QR_GET
+            or dicom.SOP_CLASS.STUDY_ROOT_QR_GET
         local saved, bytes, errs, cget_err, cget_warn, used_tls, conf, rej =
-            do_cget(host, port, called_ae, calling_ae, get_sop, build_tags(info_model),
-                level, max_pdu, timeout_s, save_dir, max_instances, add_part10, tls,
-                used_names, study.sop_classes)
+            do_cget(host, port, called_ae, calling_ae, get_sop,
+                build_tags(info_model), level, max_pdu, timeout_s, save_dir,
+                max_instances, add_part10, tls, used_names, study.sop_classes)
         tls = used_tls
         if conf then any_dicom = true end
 
@@ -695,9 +782,10 @@ action = function(host, port)
           stdnse.debug1("C-GET: Study Root rejected; retrying Patient Root")
           info_model = "patient"
           saved, bytes, errs, cget_err, cget_warn, used_tls, conf = do_cget(
-              host, port, called_ae, calling_ae, dicom.SOP_CLASS.PATIENT_ROOT_QR_GET,
-              build_tags("patient"), level, max_pdu, timeout_s, save_dir, max_instances,
-              add_part10, tls, used_names, study.sop_classes)
+              host, port, called_ae, calling_ae,
+              dicom.SOP_CLASS.PATIENT_ROOT_QR_GET, build_tags("patient"),
+              level, max_pdu, timeout_s, save_dir, max_instances, add_part10,
+              tls, used_names, study.sop_classes)
           tls = used_tls
           if conf then any_dicom = true end
         end
@@ -707,7 +795,9 @@ action = function(host, port)
           patient_id = study.patient_id, saved = saved, errors = errs,
           total_bytes = bytes, cget_err = cget_err, cget_warn = cget_warn,
         }
-        grand_saved, grand_bytes, grand_errors = grand_saved + saved, grand_bytes + bytes, grand_errors + errs
+        grand_saved = grand_saved + saved
+        grand_bytes = grand_bytes + bytes
+        grand_errors = grand_errors + errs
       end
     end
   end)
@@ -719,7 +809,8 @@ action = function(host, port)
     if any_dicom then mark_dicom_port(host, port, tls) end
     return out
   elseif #studies == 0 then
-    out["Result"] = "No studies found (server may require specific AE title or filter)"
+    out["Result"] = "No studies found "
+        .. "(server may require specific AE title or filter)"
     if any_dicom then mark_dicom_port(host, port, tls) end
     return out
   else
@@ -729,31 +820,44 @@ action = function(host, port)
 
   local study_lines, cget_errors = {}, 0
   for _, r in ipairs(results) do
-    local uid = (#r.study_uid > 40) and (r.study_uid:sub(1, 20) .. "..." .. r.study_uid:sub(-16)) or r.study_uid
+    local uid = (#r.study_uid > 40)
+        and (r.study_uid:sub(1, 20) .. "..." .. r.study_uid:sub(-16))
+        or r.study_uid
     local line = string.format("Study %s - %s", uid, r.patient_name)
     if r.patient_id ~= "" then line = line .. " (" .. r.patient_id .. ")" end
     study_lines[#study_lines + 1] = line
     if r.saved > 0 then
-      study_lines[#study_lines + 1] = string.format("  Saved: %d instances (%s)", r.saved, fmt_bytes(r.total_bytes))
+      study_lines[#study_lines + 1] = string.format(
+          "  Saved: %s (%s)", inst_label(r.saved), fmt_bytes(r.total_bytes))
     end
-    if r.cget_warn then study_lines[#study_lines + 1] = "  Warning: " .. r.cget_warn end
+    if r.cget_warn then
+      study_lines[#study_lines + 1] = "  Warning: " .. r.cget_warn
+    end
     if r.errors > 0 then
-      study_lines[#study_lines + 1] = string.format("  Errors: %d instances failed to save", r.errors)
+      study_lines[#study_lines + 1] = string.format(
+          "  Errors: %s failed to save", inst_label(r.errors))
     end
     if r.cget_err then
       study_lines[#study_lines + 1] = "  Error: " .. r.cget_err
       cget_errors = cget_errors + 1
     elseif r.saved == 0 and r.errors == 0 then
-      study_lines[#study_lines + 1] = "  No instances retrieved (C-GET may not be supported)"
+      study_lines[#study_lines + 1] =
+          "  No instances retrieved (C-GET may not be supported)"
     end
   end
   out["Retrieved"] = study_lines
-  out["Total"] = string.format("%d instances, %s saved to %s", grand_saved, fmt_bytes(grand_bytes), save_dir)
-  if grand_errors > 0 then out["Errors"] = string.format("%d instances failed to save", grand_errors) end
+  out["Total"] = string.format("%s, %s saved to %s",
+      inst_label(grand_saved), fmt_bytes(grand_bytes), save_dir)
+  if grand_errors > 0 then
+    out["Errors"] = string.format("%s failed to save",
+        inst_label(grand_errors))
+  end
   if grand_saved > 0 then
     out["WARNING"] = "Patient data (PHI) downloaded without authentication"
   elseif cget_errors == 0 and #studies > 0 then
-    out["Note"] = "Studies found but no instances retrieved. Server may not support C-GET (try C-MOVE instead), or storage SOP classes were rejected."
+    out["Note"] = "Studies found but no instances retrieved. Server may not "
+        .. "support C-GET (try C-MOVE instead), or storage SOP classes were "
+        .. "rejected."
   end
   if any_dicom then mark_dicom_port(host, port, tls) end
   return out

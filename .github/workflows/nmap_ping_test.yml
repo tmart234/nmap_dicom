@@ -77,16 +77,19 @@ jobs:
           NMAP_SCRIPT_SRC="scripts/dicom-ping.nse"
           NMAP_INFO_SRC="scripts/dicom-info.nse"
           NMAP_CFIND_SRC="scripts/dicom-cfind-ls.nse"
+          NMAP_GET_SRC="scripts/dicom-get.nse"
           NMAP_LIB_SRC="nselib/dicom.lua"
           NMAP_DIR="/usr/share/nmap"
           [ -f "$NMAP_SCRIPT_SRC" ] || { echo "::error::Missing $NMAP_SCRIPT_SRC"; exit 1; }
           [ -f "$NMAP_INFO_SRC" ]   || { echo "::error::Missing $NMAP_INFO_SRC"; exit 1; }
           [ -f "$NMAP_CFIND_SRC" ]  || { echo "::error::Missing $NMAP_CFIND_SRC"; exit 1; }
+          [ -f "$NMAP_GET_SRC" ]    || { echo "::error::Missing $NMAP_GET_SRC"; exit 1; }
           [ -f "$NMAP_LIB_SRC" ]    || { echo "::error::Missing $NMAP_LIB_SRC"; exit 1; }
           sudo mkdir -p "$NMAP_DIR/scripts" "$NMAP_DIR/nselib"
           sudo cp "$NMAP_SCRIPT_SRC" "$NMAP_DIR/scripts/"
           sudo cp "$NMAP_INFO_SRC"   "$NMAP_DIR/scripts/"
           sudo cp "$NMAP_CFIND_SRC"  "$NMAP_DIR/scripts/"
+          sudo cp "$NMAP_GET_SRC"    "$NMAP_DIR/scripts/"
           sudo cp "$NMAP_LIB_SRC"    "$NMAP_DIR/nselib/"
           sudo nmap --script-updatedb
 
